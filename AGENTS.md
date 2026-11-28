@@ -1,14 +1,17 @@
 # MS-ORB Trading Bot
 
 Live trading bots implementing the **Multi-Session Opening Range Breakout** (MS-ORB)
-strategy across OANDA (FX/commodities/indices) and IBKR (US equities).
+strategy across OANDA (FX/commodities/indices), IBKR (US equities) and cTrader (FTMO prop-firm trial).
 
 ## Repo layout
 
 - `oanda_bot/` — OANDA bot, multi-instrument (`XAU_USD`, `NAS100_USD`), Tokyo + NY sessions (London disabled 2026-07-21). **Deployed** as `ms-orb-oanda`.
 - `oanda_bot_filtered/` — variant with extra filters. **Deployed** as `ms-orb-filtered` (at `/opt/ms-orb-oanda-filtered/`).
 - `oanda_bot_orderflow/` — **CVD+ramp order flow variant**. Filters breakouts by range-period CVD alignment + pre-breakout volume ramp. **Not deployed** (local + git only).
-- `ibkr_bot/` — IBKR bot, TSLA only, NY session only. **Deployed** as `ms-orb-ibkr`.
+- `oanda_bot_configa/` — OANDA **Config-A** forward-test variant (first breakout only, HTF EMA100-aligned, 1.5×ATR14 stop, 3:1). Deployed 2026-07-05 as `ms-orb-configa`; droplet status not re-verified since.
+- `ctrader_bot/` — cTrader (FTMO) bot, Config A on `XAU_USD` + `NAS100_USD`, **Tokyo only**. **Deployed** as `ms-orb-ctrader`; FTMO trial #2 live since 2026-11-17. Do not run a local copy while the droplet one runs (token rotation conflict).
+- `ibkr_bot/` — IBKR bot, TSLA only, NY session only, **Config A** (RR 3, ATR stop — not the candle-stop/RR 5 rules below). **Deployed** as `ms-orb-ibkr`; rewritten 2026-11-17 (fill-based order handling, exit detection from fills, startup reconciliation, stale-data guard) and redeployed 2026-11-22 on a fresh IBKR paper account. Tests: `test_order_flow.py`, `test_session_manager.py`.
+- `research/` — one-off research scripts and dated result folders (walk-forward, seasonality, forensics, FTMO Monte Carlo). See `research/README.md`.
 - `ms_orb_filter.pine` — TradingView Pine indicator (volume/ADX filter) used for manual chart overlay. Not consumed by the bots.
 
 ### Backtests (all in `oanda_bot/`)
@@ -63,6 +66,10 @@ within `session_close`, so the session can still trade that day.
 
 ## Strategy rules (canonical — match the backtest)
 
+These are the base rules run by `oanda_bot/` and `oanda_bot_filtered/`. The Config-A bots
+(`ibkr_bot/`, `ctrader_bot/`, `oanda_bot_configa/`) share the range and trigger logic but use
+first breakout only, HTF EMA100 alignment, a 1.5×ATR14 stop and `RR_TARGET=3.0` (their `config.py`).
+
 - **Opening range**: first 30 minutes of each session (6 × M5 candles). Membership is decided by each **candle's own NY-local start time** in `[range_start, range_end)` via `SessionManager._candle_in_range_window()` — *never* by wall-clock, so the pre-range candle that completes exactly at `range_start` (e.g. 17:55–18:00 for Tokyo) cannot leak in.
 - **Entry trigger**: a 5-minute candle *closes* above `range_high` (LONG) or below `range_low` (SHORT)
 - **Entry price**: `candle.close` of the breakout candle. Placed as a **LIMIT** order (not market), so a shallow breakout sits just barely above the range edge.
@@ -88,24 +95,53 @@ within `session_close`, so the session can still trade that day.
 |---|---|---|
 | API | `oandapyV20` REST | `ib_insync` |
 | Instruments | `XAU_USD`, `NAS100_USD` | `TSLA` |
-| Sessions | Tokyo, London, NY | NY only |
+| Sessions | Tokyo, NY (London disabled) | NY only |
+| Rules | Base: candle stop, RR 5 | Config A: 1.5×ATR stop, RR 3, HTF-aligned |
 | Order type | LIMIT + attached SL/TP | Bracket (MKT + SL stop + TP limit) |
 | Sizing | Pip-based units | Share-based |
 | Sleep pattern | `time.sleep()` | `ib.sleep()` (keeps event loop alive) |
 | Ports (IBKR) | — | 7497 TWS paper / 7496 live / 4002 GW paper / 4001 GW live |
 
+### IBKR bot behaviour (since the 2026-11-17 rewrite)
+
+- An entry counts only when the parent order is **Filled** (waits `ENTRY_FILL_TIMEOUT`, default 30s); otherwise the whole bracket is cancelled and the session closes. (The old code treated a 2s-old `PendingSubmit` as failure while the order went on to fill untracked.)
+- Exit price/reason come from the bracket children's fills, not price polling. A disconnect is never treated as flat.
+- At startup it cancels stale orders, adopts a position whose bracket is working, and otherwise logs `TRADING BLOCKED` and sends no entries until the account is flat.
+- Bars older than `DATA_MAX_LAG_SECONDS` (default 180) are ignored; every bar logs `CANDLE LAG`. The paper account needs **real-time US-stock data shared from the live account** — without it IB serves 15-minute-delayed bars (the cause of the unusable Jul–Nov 2026 forward test).
+- Entry is MKT; `ENTRY SLIPPAGE` is logged in R. MKT vs LIMIT is an open decision pending slippage data.
+- No holiday / early-close calendar (as far as known).
+
 ## Deployment
 
-Bots run on a **DigitalOcean droplet at `146.190.76.14`** (root login), all OANDA
-on **demo/practice** accounts. `trades.db` and `logs/bot.log` on the local machine
+Bots run on a **DigitalOcean droplet at `146.190.76.14`** (root login, Ubuntu 22.04), all OANDA
+on **demo/practice** accounts, IBKR on a **paper** account, cTrader on an **FTMO free trial**. `trades.db` and `logs/bot.log` on the local machine
 are stale — SSH into the droplet to see live state. Supervisor is **systemd**.
 
 | Service (systemd) | Remote dir | Source dir |
 |---|---|---|
 | `ms-orb-oanda` | `/opt/ms-orb-oanda/` | `oanda_bot/` |
 | `ms-orb-filtered` | `/opt/ms-orb-oanda-filtered/` | `oanda_bot_filtered/` |
+| `ms-orb-configa` | `/opt/ms-orb-configa/` | `oanda_bot_configa/` |
+| `ms-orb-ctrader` | `/opt/ms-orb-ctrader/` | `ctrader_bot/` |
 | `ms-orb-ibkr` | `/opt/ms-orb-ibkr/` | `ibkr_bot/` |
 | `ms-orb-oanda-orderflow` | — (not deployed) | `oanda_bot_orderflow/` |
+
+State as of 2026-11-22: `ms-orb-oanda` and `ms-orb-filtered` running single-entry / Tokyo+NY
+(deployed 2026-11-17); `ms-orb-ctrader` running FTMO trial #2; `ms-orb-ibkr` running and enabled
+on the new paper account (deployed 2026-11-22, first live session Mon 2026-11-23).
+
+**Logs.** `ms-orb-oanda` and `ms-orb-filtered` log to the **systemd journal** on the droplet
+(`journalctl -u <svc>`; scanning 7 days is slow). `ms-orb-ibkr` and `ms-orb-ctrader` log to
+`/var/log/<service>.log`.
+
+**IB Gateway.** Runs as a docker container from `/opt/ms-orb-ibkr/deploy/` (`docker compose`,
+image `ghcr.io/gnzsnz/ib-gateway`, IBC auto-login, paper mode). The login is in
+`/opt/ms-orb-ibkr/deploy/.env` (`TWS_USERID`, `TWS_PASSWORD`); the bot code holds no account
+number and trades whatever account the gateway is logged in to. To switch accounts: edit that
+file, `docker compose up -d` (a plain `docker restart` keeps the old login), move
+`ibkr_trades.db` aside, redeploy. A gateway watchdog (systemd timer) probes the API with
+clientId 97. Never log in to the same paper username elsewhere while the bot runs. **The gateway
+version is desupported by IB on 2026-12-15 — pull a newer image before then.**
 
 **Deploy = rsync, NOT git pull.** Each bot has `deploy/deploy.sh` that rsyncs the
 local dir to its `/opt` target and `systemctl restart`s its service (`.git`, `.env`,
@@ -116,6 +152,20 @@ local dir to its `/opt` target and `systemctl restart`s its service (`.git`, `.e
 SERVER=146.190.76.14 bash oanda_bot/deploy/deploy.sh
 ssh root@146.190.76.14 'journalctl -u ms-orb-oanda -f'   # tail logs
 ```
+
+### Helper scripts (repo root, run on the Mac, password prompt per ssh call)
+
+| Script | What it does |
+|---|---|
+| `droplet_check.sh` | Read-only health check: service states, OANDA 401 counts, warnings, latest status, plus a cTrader section |
+| `tsla_check.sh`, `tsla_check2.sh`, `tsla_check3.sh` | Read-only TSLA bot audits from `/var/log/ms-orb-ibkr.log` |
+| `tsla_data_check.sh` | Read-only probe: are TSLA quotes real-time or delayed on the paper account (works with the market closed) |
+| `tsla_start.sh` | Sets the old `ibkr_trades.db` aside, deploys `ibkr_bot`, enables the service |
+| `tsla_readonly_fix.sh` | Restarts the gateway and the bot (clears a "Read-Only mode" Error 321 seen on an account's first login) |
+| `ctrader_bot/deploy/push_trial_env.sh`, `set_risk.sh` | Switch FTMO trial account / set risk on the droplet |
+
+When writing such scripts: inside an `ssh ... 'bash -s' <<EOF` block, give `docker` commands
+`< /dev/null`, or they swallow the rest of the script.
 
 > `oanda_bot_filtered/deploy/` targets the filtered deployment separately:
 > `/opt/ms-orb-oanda-filtered`, service `ms-orb-filtered`, and log
@@ -130,7 +180,12 @@ ssh root@146.190.76.14 'journalctl -u ms-orb-oanda -f'   # tail logs
 - **Check actual placed orders**: `sqlite3 oanda_bot/trades.db "SELECT session, instrument, entry_time, entry_price, stop_loss, take_profit, opening_range_high, opening_range_low FROM trades ORDER BY entry_time DESC LIMIT 10;"` on the droplet.
 - **Verify RR_TARGET**: `(take_profit - entry_price) / (entry_price - stop_loss)` should equal `RR_TARGET` (default 5.0).
 - **Verify entry above range**: for longs, `entry_price > opening_range_high`; for shorts, `entry_price < opening_range_low`. Because entries are shallow (often only 1–2 pts outside the range), they can *look* like they're in-range on a chart even when they technically aren't.
-- **Session state dump**: every 5 minutes `main.py` logs all session states + ranges via `_log_status()`. Grep the log for `=== Status` lines.
+- **Session state dump**: every 5 minutes `main.py` logs all session states + ranges via `_log_status()`. Grep the log for `=== Status` lines. A disabled session (London) shows `SESSION_CLOSED` with 0 trades and no range whenever no session is active — that is normal, not a sign it traded.
+- **OANDA `401 Insufficient authorization` on candle requests**: intermittent, hits both OANDA bots in the same second, ~30/day at weekends and 0–2 on normal trading days. Looks server-side; the next poll succeeds. Only worth chasing if it clusters inside a session.
+- **IBKR `Error 321 ... Read-Only mode`**: the gateway's API is read-only, every order would be rejected. `bash tsla_readonly_fix.sh`.
+- **IBKR tests** run in any order: `python3 -m pytest -q ibkr_bot`.
+- **cTrader: signal logged, then no order line** (open issue, found 2026-11-23, not yet fixed): `calculate_position_size()` in `ctrader_bot/strategy.py` returns whole units via `int()`. On a 10k account at 1% risk (~$100), a NAS stop wider than ~100 points gives < 1 unit → 0 → `main.py` logs `Position size is 0, skipping trade` (no instrument name in that line, so an instrument grep hides it) and the session stays in `PENDING_ORDER` until close. Seen on NAS100 Tokyo 2026-11-22 (stop 140.9 pts; cause inferred from code, the log line itself not yet seen). The same rounding under-sizes every NAS trade (e.g. 1.67 → 1 unit). Fix depends on the broker's NAS `minVol`/`step` (logged at startup, grep `minVol`).
+- **cTrader log timestamps are UTC**; Tokyo range starts 23:00 UTC (the Sunday session started recording at 23:10 UTC on 2026-11-22). When grepping for session events, exclude the 5-minute status lines with `grep -v "State:"`.
 
 ## Research findings (win-rate vs reward-risk)
 
@@ -142,4 +197,6 @@ Established via `backtest_research.py` + `ml_classifier.py` (12mo, OOS-validated
 - **Costs matter most**: tight candle stops die to spread; intraday **FX majors are unprofitable** (spread ≈ 16–27% of a tight ATR stop) — trade **indices/metals** only.
 - **ML**: gradient boosting on the feature set tops out at **AUC 0.55** and doesn't beat the simple manual rules — no hidden alpha in M5 OHLCV+tick-volume. Beating ~PF 1.6 needs richer data (order book, cross-asset, alt-data), not more modeling.
 
-See memory `project_wr3r_research.md`, `project_ml_classifier.md` for detail.
+- **Walk-forward (Nov 2026, `research/walkforward_filters.py`)**: the filter combination fails out-of-sample. Only **NAS100 Tokyo** survives (+86R since 2024, t≈2.1); XAU is negative. Over 48 months the base Config-A portfolio is net negative — the edge is 2026-loaded. **TSLA NY Config A** (backtest +119R over 4 years, PF 1.26) is the next candidate, hence the IBKR forward test.
+
+See memory `project_wr3r_research.md`, `project_ml_classifier.md`, `project_walkforward_2026_11.md` for detail.
