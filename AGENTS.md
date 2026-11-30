@@ -128,7 +128,7 @@ are stale — SSH into the droplet to see live state. Supervisor is **systemd**.
 
 State as of 2026-11-22: `ms-orb-oanda` and `ms-orb-filtered` running single-entry / Tokyo+NY
 (deployed 2026-11-17); `ms-orb-ctrader` running FTMO trial #2; `ms-orb-ibkr` running and enabled
-on the new paper account (deployed 2026-11-22, first live session Mon 2026-11-23).
+on the new paper account (deployed 2026-11-22). It produced no forward data in its first week: no bars on Mon 2026-11-23, then the gateway was down 2026-11-24 → 11-30 (recovered 2026-11-30 22:20 UTC; 0 trades so far). cTrader fractional NAS sizing deployed 2026-11-30.
 
 **Logs.** `ms-orb-oanda` and `ms-orb-filtered` log to the **systemd journal** on the droplet
 (`journalctl -u <svc>`; scanning 7 days is slow). `ms-orb-ibkr` and `ms-orb-ctrader` log to
@@ -140,7 +140,7 @@ image `ghcr.io/gnzsnz/ib-gateway`, IBC auto-login, paper mode). The login is in
 number and trades whatever account the gateway is logged in to. To switch accounts: edit that
 file, `docker compose up -d` (a plain `docker restart` keeps the old login), move
 `ibkr_trades.db` aside, redeploy. A gateway watchdog (systemd timer) probes the API with
-clientId 97. Never log in to the same paper username elsewhere while the bot runs. **The gateway
+clientId 97 and restarts the container after two failed probes; it looks the container name up (`deploy-ib-gateway-1` under compose v2, `deploy_ib-gateway_1` under v1 — a hard-coded old name left the gateway dead 2026-11-24 → 11-30). A second timer, `ib-gateway-daily-restart.timer`, restarts the gateway at 08:30 New York Mon–Fri (fresh login and data connections before the range). Both are installed by `ibkr_bot/deploy/setup_watchdog.sh`. The gateway also restarts itself at 23:59 UTC (`AUTO_RESTART_TIME`); on 2026-11-23 that ended on an "Unrecognized Username or Password" dialog (cause unknown) with the API port closed. Never log in to the same paper username elsewhere while the bot runs. **The gateway
 version is desupported by IB on 2026-12-15 — pull a newer image before then.**
 
 **Deploy = rsync, NOT git pull.** Each bot has `deploy/deploy.sh` that rsyncs the
@@ -161,6 +161,10 @@ ssh root@146.190.76.14 'journalctl -u ms-orb-oanda -f'   # tail logs
 | `tsla_check.sh`, `tsla_check2.sh`, `tsla_check3.sh` | Read-only TSLA bot audits from `/var/log/ms-orb-ibkr.log` |
 | `tsla_data_check.sh` | Read-only probe: are TSLA quotes real-time or delayed on the paper account (works with the market closed) |
 | `tsla_start.sh` | Sets the old `ibkr_trades.db` aside, deploys `ibkr_bot`, enables the service |
+| `tsla_status.sh` | Read-only TSLA bot status since the 2026-11-22 redeploy: service, gateway container, candle lag per day, session events, errors, trades |
+| `tsla_gateway_diag.sh` | Read-only gateway diagnosis: watchdog log, gateway (IBC) login lines, java process, bot data timeouts |
+| `tsla_recover.sh` | Installs the watchdog + daily-restart timer, archives the bot log to `.gz`, restarts gateway and bot |
+| `ctrader_check.sh` | Read-only cTrader bot status: service, settings, `minVol`/step, orders and fills, size-0 skips, errors |
 | `tsla_readonly_fix.sh` | Restarts the gateway and the bot (clears a "Read-Only mode" Error 321 seen on an account's first login) |
 | `ctrader_bot/deploy/push_trial_env.sh`, `set_risk.sh` | Switch FTMO trial account / set risk on the droplet |
 
@@ -183,6 +187,8 @@ When writing such scripts: inside an `ssh ... 'bash -s' <<EOF` block, give `dock
 - **Session state dump**: every 5 minutes `main.py` logs all session states + ranges via `_log_status()`. Grep the log for `=== Status` lines. A disabled session (London) shows `SESSION_CLOSED` with 0 trades and no range whenever no session is active — that is normal, not a sign it traded.
 - **OANDA `401 Insufficient authorization` on candle requests**: intermittent, hits both OANDA bots in the same second, ~30/day at weekends and 0–2 on normal trading days. Looks server-side; the next poll succeeds. Only worth chasing if it clusters inside a session.
 - **IBKR `Error 321 ... Read-Only mode`**: the gateway's API is read-only, every order would be rejected. `bash tsla_readonly_fix.sh`.
+- **IBKR bot crash-looping with `API connection failed: TimeoutError()`** right after `Connected`: the gateway's java process is alive but not logged in (socat accepts TCP, API port closed). Check `/var/log/ib-gateway-watchdog.log` and the gateway log (`bash tsla_gateway_diag.sh`); recover with `bash tsla_recover.sh`.
+- **IBKR: every `reqHistoricalData` times out while the API still answers** (seen 2026-11-23 from 05:28 UTC, after IB's ~05:00 UTC reset, for the whole NY session): the handshake watchdog cannot see it and the bot does not react to it (open). The 08:30 New York daily gateway restart is the mitigation.
 - **IBKR tests** run in any order: `python3 -m pytest -q ibkr_bot`.
 - **cTrader NAS sizing** (fixed and deployed 2026-11-30): `calculate_position_size()` in `ctrader_bot/strategy.py` used `int()` (whole units), so on the 10k trial a NAS stop wider than ~100 points sized to 0 (`Position size is 0, skipping trade`, confirmed for NAS100 Tokyo 2026-11-22) and every other NAS trade was under-sized (e.g. 1.31 → 1 unit). FTMO `US100.cash` is `minVol=1, step=1` in centi-units = 0.01 index units (XAU is `minVol=100` = 1 oz). Sizing now takes the broker step via `CTraderClient.get_volume_step()` and rounds down to it; units can be fractional (order lines read e.g. `1.3 units`). Still open: after a size-0 skip the session stays in `PENDING_ORDER` until close. Read-only status script: `bash ctrader_check.sh` (repo root, needs a normal terminal for the password).
 - **cTrader log timestamps are UTC**; Tokyo range starts 23:00 UTC (the Sunday session started recording at 23:10 UTC on 2026-11-22). When grepping for session events, exclude the 5-minute status lines with `grep -v "State:"`.

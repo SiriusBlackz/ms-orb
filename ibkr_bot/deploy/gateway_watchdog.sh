@@ -13,7 +13,12 @@
 # window (23:50-00:15 ET).
 set -uo pipefail
 
-CONTAINER="${GW_CONTAINER:-deploy_ib-gateway_1}"
+# The container name depends on the compose version: v1 named it
+# deploy_ib-gateway_1, v2 names it deploy-ib-gateway-1. A wrong name makes
+# `docker restart` fail every time, so look it up instead of hard-coding it.
+CONTAINER="${GW_CONTAINER:-$(docker ps -a --format '{{.Names}}' < /dev/null 2>/dev/null \
+    | grep -E '^deploy[-_]ib-gateway[-_]1$' | head -1)}"
+CONTAINER="${CONTAINER:-deploy-ib-gateway-1}"
 HOST="${GW_HOST:-127.0.0.1}"
 PORT="${GW_PORT:-4002}"
 PYTHON="${GW_PYTHON:-/opt/ms-orb-ibkr/venv/bin/python3}"
