@@ -20,6 +20,7 @@ import pytz
 
 from config import (
     ENABLED_SESSIONS,
+    LONG_ONLY_INSTRUMENTS,
     SessionConfig,
     SessionName,
     SESSIONS,
@@ -354,6 +355,15 @@ class SessionManager:
             # Check for breakout if we can still trade
             if ctx.can_trade and self._is_in_entry_window(current_time, config):
                 signal = ctx.breakout_detector.check_breakout(candle)
+                if (signal and signal.direction == Direction.SHORT
+                        and self.instrument in LONG_ONLY_INSTRUMENTS):
+                    # The detector has marked the down-break as used, so this
+                    # logs once; an up-break later in the window still trades.
+                    logger.info(
+                        f"[{ctx.session.value}] {self.instrument} SHORT breakout ignored "
+                        f"(long-only instrument) @ {signal.entry_price:.5f}"
+                    )
+                    signal = None
                 if signal:
                     signal = self._apply_config_a_rules(ctx, signal, candle)
                 if signal:
@@ -435,6 +445,11 @@ class SessionManager:
 
         Returns the (possibly rebuilt) signal, or None if rejected.
         """
+        # Original MS-ORB rules (candle stop, no HTF filter) need no indicators:
+        # the raw signal already carries the breakout-candle stop and RR target.
+        if not TradingConfig.HTF_ALIGN and TradingConfig.STOP_MODE != "atr":
+            return signal
+
         indicators = self._fetch_indicators(signal, candle)
         if indicators is None:
             logger.error(

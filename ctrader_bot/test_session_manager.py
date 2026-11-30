@@ -301,6 +301,75 @@ class TestConfigARules(unittest.TestCase):
         )
 
 
+class TestOriginalRules(unittest.TestCase):
+    """The second instance (TSLA + SpaceX, NY) runs the original M5 rules:
+    STOP_MODE=candle, HTF_ALIGN=false, RR 5. The raw signal must pass through
+    untouched and must not depend on an indicator fetch."""
+
+    def test_candle_stop_rr5_without_indicators(self):
+        from unittest import mock
+        from config import TradingConfig
+        breakout = make_candle(18, 35, high=106.5, low=104.0, close=106.0)
+        client = FakeClient(fail=True)   # any indicator fetch would raise
+        with mock.patch.object(TradingConfig, "HTF_ALIGN", False), \
+             mock.patch.object(TradingConfig, "STOP_MODE", "candle"), \
+             mock.patch.object(TradingConfig, "RR_TARGET", 5.0), \
+             mock.patch.object(TradingConfig, "FIRST_BREAKOUT_ONLY", False):
+            mgr, clock = build_manager(client)
+            feed_tokyo_range(mgr, clock)
+            clock.now = ny(18, 40)
+            signal = mgr.process_candle(breakout)
+        self.assertIsNotNone(signal, "original rules should trade the raw breakout")
+        self.assertEqual(client.calls, 0, "original rules must not fetch indicators")
+        self.assertEqual(signal.direction, Direction.LONG)
+        self.assertEqual(signal.entry_price, 106.0)        # breakout candle close
+        self.assertEqual(signal.stop_loss, 104.0)          # breakout candle low
+        self.assertAlmostEqual(signal.take_profit, 106.0 + 5 * 2.0, places=6)
+        self.assertEqual(
+            mgr.contexts[SessionName.TOKYO].state, SessionState.PENDING_ORDER)
+
+
+class TestLongOnlyInstrument(unittest.TestCase):
+    """LONG_ONLY_INSTRUMENTS: a short breakout is ignored without closing the
+    session, and a later long breakout still trades."""
+
+    def _run(self, long_only):
+        from unittest import mock
+        from config import TradingConfig
+        import session_manager as sm_mod
+        down = make_candle(18, 35, high=EXPECTED_LOW + 1.0, low=EXPECTED_LOW - 3.0,
+                           close=EXPECTED_LOW - 2.0)
+        up = make_candle(18, 40, high=EXPECTED_HIGH + 2.5, low=EXPECTED_HIGH - 1.0,
+                         close=EXPECTED_HIGH + 2.0)
+        with mock.patch.object(TradingConfig, "HTF_ALIGN", False), \
+             mock.patch.object(TradingConfig, "STOP_MODE", "candle"), \
+             mock.patch.object(TradingConfig, "FIRST_BREAKOUT_ONLY", False), \
+             mock.patch.object(sm_mod, "LONG_ONLY_INSTRUMENTS", long_only):
+            mgr, clock = build_manager(FakeClient(fail=True))
+            feed_tokyo_range(mgr, clock)
+            clock.now = ny(18, 40)
+            first = mgr.process_candle(down)
+            state_after_first = mgr.contexts[SessionName.TOKYO].state
+            second = None
+            if first is None:
+                clock.now = ny(18, 45)
+                second = mgr.process_candle(up)
+        return first, state_after_first, second
+
+    def test_short_ignored_then_long_trades(self):
+        first, state, second = self._run(["XAU_USD"])
+        self.assertIsNone(first, "short breakout must be ignored on a long-only instrument")
+        self.assertEqual(state, SessionState.WATCHING_FOR_BREAKOUT)
+        self.assertIsNotNone(second, "a later long breakout should still trade")
+        self.assertEqual(second.direction, Direction.LONG)
+
+    def test_short_trades_when_not_long_only(self):
+        first, state, _ = self._run([])
+        self.assertIsNotNone(first)
+        self.assertEqual(first.direction, Direction.SHORT)
+        self.assertEqual(state, SessionState.PENDING_ORDER)
+
+
 class TestNoReentry(unittest.TestCase):
 
     def test_target_exit_closes_session(self):

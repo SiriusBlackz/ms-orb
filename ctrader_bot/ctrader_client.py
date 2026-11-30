@@ -453,6 +453,8 @@ class CTraderConnection:
                 symbol_id=int(sym["symbolId"]), name=sym.get("symbolName", broker_name),
                 digits=5, min_volume=VOLUME_SCALE, max_volume=2**53, step_volume=VOLUME_SCALE)
 
+        if not wanted_ids:
+            return
         # fill in digits / volume constraints from full symbol details
         detail = await self._request(PT["SYMBOL_BY_ID_REQ"], {
             "ctidTraderAccountId": self.account_id, "symbolId": wanted_ids,

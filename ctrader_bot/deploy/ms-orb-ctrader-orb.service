@@ -1,0 +1,33 @@
+[Unit]
+Description=MS-ORB cTrader ORB bot (original M5 rules, TSLA + SpaceX, NY session, demo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=msorbbot
+Group=msorbbot
+WorkingDirectory=/opt/ms-orb-ctrader-orb
+EnvironmentFile=/opt/ms-orb-ctrader-orb/.env
+
+ExecStart=/opt/ms-orb-ctrader-orb/venv/bin/python3 main.py
+
+# Logging
+StandardOutput=append:/var/log/ms-orb-ctrader-orb.log
+StandardError=append:/var/log/ms-orb-ctrader-orb.log
+
+# Auto-restart on failure
+Restart=on-failure
+RestartSec=30
+
+# Safety limits
+MemoryMax=512M
+CPUQuota=50%
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/ms-orb-ctrader-orb /var/log/ms-orb-ctrader-orb.log
+
+[Install]
+WantedBy=multi-user.target

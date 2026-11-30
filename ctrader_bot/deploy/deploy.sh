@@ -3,14 +3,18 @@
 # Usage: SERVER=1.2.3.4 bash deploy.sh
 #    or: bash deploy.sh 1.2.3.4
 #
-# This deploys ONLY the Config-A forward-test bot (ms-orb-ctrader). It must
-# never touch ms-orb-oanda or ms-orb-filtered.
+# By default this deploys ONLY the Config-A forward-test bot (ms-orb-ctrader).
+# It must never touch ms-orb-oanda or ms-orb-filtered.
+#
+# The same code also runs as a second instance (original M5 rules, TSLA +
+# SpaceX, NY session). To update THAT instance instead:
+#   INSTANCE=orb SERVER=1.2.3.4 bash deploy.sh
 set -euo pipefail
 
 SERVER="${1:-${SERVER:-}}"
 SSH_USER="${SSH_USER:-root}"
-APP_DIR="/opt/ms-orb-ctrader"
-SERVICE_NAME="ms-orb-ctrader"
+SERVICE_NAME="ms-orb-ctrader${INSTANCE:+-$INSTANCE}"
+APP_DIR="/opt/$SERVICE_NAME"
 BOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ -z "$SERVER" ]; then
@@ -30,6 +34,8 @@ echo ""
 echo "[1/4] Syncing code to server..."
 rsync -avz --delete \
     --exclude '.env' \
+    --exclude '.env.bak.*' \
+    --exclude '.pytest_cache' \
     --exclude 'venv/' \
     --exclude '__pycache__' \
     --exclude '*.pyc' \

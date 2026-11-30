@@ -73,10 +73,20 @@ SESSIONS = {
 }
 
 
-# Instruments to trade
+# Instruments to trade (internal keys; SYMBOL_MAP gives the broker's names).
+# Env-overridable so a second instance of this bot can trade other markets,
+# e.g. INSTRUMENTS=TSLA,SPCX for the NY-session stock instance.
 INSTRUMENTS = [
-    "XAU_USD",      # Gold
-    "NAS100_USD",   # Nasdaq 100
+    i.strip() for i in os.getenv("INSTRUMENTS", "XAU_USD,NAS100_USD").split(",")
+    if i.strip()
+]
+
+# Instruments on which SHORT breakouts are ignored (the broker blocks short
+# selling), e.g. FTMO's SPCX during the SpaceX IPO lock-up. A later LONG
+# breakout in the same session can still trade. Empty by default.
+LONG_ONLY_INSTRUMENTS = [
+    i.strip() for i in os.getenv("LONG_ONLY_INSTRUMENTS", "").split(",")
+    if i.strip()
 ]
 
 # Sessions this bot is allowed to trade. Config A is Tokyo-only — London and
@@ -174,6 +184,8 @@ class TradingConfig:
             errors.append(f"STOP_MODE must be 'atr' or 'candle', got: {cls.STOP_MODE}")
         if cls.ATR_STOP_MULT <= 0:
             errors.append(f"ATR_STOP_MULT must be positive, got: {cls.ATR_STOP_MULT}")
+        if not INSTRUMENTS:
+            errors.append("INSTRUMENTS is empty")
         if not ENABLED_SESSIONS:
             errors.append("ENABLED_SESSIONS is empty")
 
