@@ -253,10 +253,11 @@ class TradingBot:
             risk_percent=TradingConfig.RISK_PER_TRADE,
             entry_price=signal.entry_price,
             stop_price=signal.stop_loss,
+            step=self.client.get_volume_step(instrument),
         )
 
         if units <= 0:
-            logger.warning(f"Position size is 0, skipping trade")
+            logger.warning(f"Position size is 0, skipping trade | {instrument}")
             return
 
         # Adjust units for direction

@@ -156,7 +156,7 @@ class Price:
 class Position:
     """Open position summary."""
     instrument: str
-    units: int          # signed: positive = long, negative = short
+    units: float        # signed: positive = long, negative = short
     avg_price: float
     unrealized_pnl: float = 0.0
 
@@ -168,7 +168,7 @@ class OrderResult:
     order_id: Optional[str] = None
     trade_id: Optional[str] = None
     fill_price: Optional[float] = None
-    units: Optional[int] = None
+    units: Optional[float] = None
     error: Optional[str] = None
 
 
@@ -181,6 +181,12 @@ class SymbolInfo:
     min_volume: int    # centi-units
     max_volume: int
     step_volume: int
+
+
+def _units_from_volume(volume: int) -> float:
+    """Broker centi-unit volume -> units (an int when it is a whole number)."""
+    units = volume / VOLUME_SCALE
+    return int(units) if units == int(units) else units
 
 
 class CTraderError(Exception):
@@ -550,6 +556,17 @@ class CTraderClient:
             raise CTraderError(f"Unknown instrument {instrument}")
         return info
 
+    def get_volume_step(self, instrument: str) -> float:
+        """Smallest tradable size increment for the instrument, in units.
+
+        Falls back to 1.0 (whole units) if the symbol is unknown.
+        """
+        try:
+            info = self._sym(instrument)
+        except CTraderError:
+            return 1.0
+        return max(info.step_volume, 1) / VOLUME_SCALE
+
     # ── interface: connection / account ──────────────────────
 
     def test_connection(self) -> bool:
@@ -687,7 +704,7 @@ class CTraderClient:
             return None
         pos = positions[0]
         td = pos.get("tradeData", {})
-        units = int(td.get("volume", 0)) // VOLUME_SCALE
+        units = _units_from_volume(int(td.get("volume", 0)))
         if _enum(td.get("tradeSide"), TRADE_SIDE_NAMES) == TRADE_SIDE["SELL"]:
             units = -units
         return Position(instrument=instrument, units=units,
@@ -768,7 +785,7 @@ class CTraderClient:
     def place_limit_order(
         self,
         instrument: str,
-        units: int,
+        units: float,
         price: float,
         stop_loss: float,
         take_profit: float,
@@ -779,7 +796,8 @@ class CTraderClient:
         except CTraderError as e:
             return OrderResult(success=False, error=str(e))
 
-        volume = abs(units) * VOLUME_SCALE
+        # units may be fractional (e.g. 1.31 index units); 1e-6 guards float error
+        volume = int(abs(units) * VOLUME_SCALE + 1e-6)
         volume -= volume % info.step_volume  # round down to step
         if volume < info.min_volume:
             return OrderResult(success=False, error=(

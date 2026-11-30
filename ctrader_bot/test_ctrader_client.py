@@ -277,5 +277,71 @@ class TestStateMapping(unittest.TestCase):
         self.assertIsNone(client.get_price("NAS100_USD"))  # no spot yet
 
 
+class TestFractionalSizing(unittest.TestCase):
+    """FTMO US100.cash trades in 0.01-unit steps (minVol=1, step=1 centi-units).
+    Sizing must use that step so NAS risks the full 1%, not a whole-unit floor."""
+
+    def _nas_client(self):
+        client, conn = make_client()
+        conn.symbols["NAS100_USD"] = SymbolInfo(
+            symbol_id=205, name="US100.cash", digits=2,
+            min_volume=1, max_volume=10_000_000, step_volume=1)
+        return client, conn
+
+    def test_volume_step_in_units(self):
+        client, _ = self._nas_client()
+        self.assertEqual(client.get_volume_step("NAS100_USD"), 0.01)
+        self.assertEqual(client.get_volume_step("XAU_USD"), 1.0)
+        self.assertEqual(client.get_volume_step("UNKNOWN"), 1.0)
+
+    def test_wide_stop_no_longer_sizes_to_zero(self):
+        """2026-11-22: stop 140.92 pts on a 10k account sized to 0 and was skipped."""
+        from strategy import calculate_position_size
+        units = calculate_position_size(10_000, 0.01, 25732.04, 25732.04 - 140.92, step=0.01)
+        self.assertEqual(units, 0.70)
+        self.assertLessEqual(units * 140.92, 100.0)        # never over 1%
+        self.assertGreater(units * 140.92, 98.0)
+
+    def test_fraction_kept_and_rounded_down(self):
+        from strategy import calculate_position_size
+        # 2026-11-23: stop 76.51 pts -> 1.307 units due; was placed as 1
+        self.assertEqual(calculate_position_size(10_000, 0.01, 26619.74, 26696.25, step=0.01), 1.30)
+        # exact multiples survive float error
+        self.assertEqual(calculate_position_size(10_000, 0.01, 100.0, 0.0, step=0.01), 1)
+        self.assertEqual(calculate_position_size(10_000, 0.01, 1000.0, 900.0, step=0.01), 1)
+
+    def test_whole_unit_step_unchanged(self):
+        from strategy import calculate_position_size
+        units = calculate_position_size(10_000, 0.01, 3603.82, 3589.58)   # XAU, default step
+        self.assertEqual(units, 7)
+        self.assertIsInstance(units, int)
+        self.assertEqual(calculate_position_size(10_000, 0.01, 3603.82, 3589.58, step=1.0), 7)
+        self.assertEqual(calculate_position_size(10_000, 0.01, 100.0, 100.0), 0)
+
+    def test_fractional_units_reach_the_wire(self):
+        client, conn = self._nas_client()
+        conn.next_execution_event = {
+            "executionType": "ORDER_ACCEPTED", "order": {"orderId": 781},
+        }
+        for units, expected in ((-1.3, 130), (0.7, 70), (1.31, 131), (3, 300)):
+            r = client.place_limit_order("NAS100_USD", units=units, price=25000.0,
+                                         stop_loss=25100.0, take_profit=24700.0)
+            self.assertTrue(r.success)
+            _, payload = conn.sent[-1]
+            self.assertEqual(payload["volume"], expected)
+            self.assertEqual(payload["tradeSide"], 1 if units > 0 else 2)
+
+    def test_fractional_position_read_back(self):
+        client, conn = self._nas_client()
+        conn.responses[PT["RECONCILE_REQ"]] = {
+            "position": [{
+                "positionId": 9003, "price": 25000.0,
+                "tradeData": {"symbolId": 205, "volume": 70, "tradeSide": 2},
+            }],
+        }
+        pos = client.get_position("NAS100_USD")
+        self.assertEqual(pos.units, -0.7)   # was 70 // 100 == 0 -> looked flat
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,6 +1,7 @@
 """MS-ORB strategy logic for range detection and breakout signals."""
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from enum import Enum
@@ -336,7 +337,8 @@ def calculate_position_size(
     risk_percent: float,
     entry_price: float,
     stop_price: float,
-) -> int:
+    step: float = 1.0,
+) -> float:
     """Calculate position size based on risk.
 
     Args:
@@ -344,18 +346,23 @@ def calculate_position_size(
         risk_percent: Risk as decimal (0.01 = 1%).
         entry_price: Entry price.
         stop_price: Stop loss price.
+        step: Smallest tradable size increment in units (broker volume step).
+            The size is rounded DOWN to a multiple of it, so risk never
+            exceeds the target. Default 1.0 = whole units.
 
     Returns:
-        Number of units to trade.
+        Number of units to trade (an int when it is a whole number).
     """
     risk_amount = account_balance * risk_percent
     risk_per_unit = abs(entry_price - stop_price)
 
-    if risk_per_unit <= 0:
+    if risk_per_unit <= 0 or step <= 0:
         return 0
 
-    units = int(risk_amount / risk_per_unit)
-    return max(units, 0)
+    # 1e-9 guards against float error turning e.g. 131.0 steps into 130.999…
+    steps = math.floor(risk_amount / risk_per_unit / step + 1e-9)
+    units = round(max(steps, 0) * step, 6)
+    return int(units) if units == int(units) else units
 
 
 if __name__ == "__main__":
