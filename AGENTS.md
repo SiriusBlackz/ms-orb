@@ -111,6 +111,11 @@ first breakout only, HTF EMA100 alignment, a 1.5×ATR14 stop and `RR_TARGET=3.0`
 - Bars older than `DATA_MAX_LAG_SECONDS` (default 180) are ignored; every bar logs `CANDLE LAG`. The paper account needs **real-time US-stock data shared from the live account** — without it IB serves 15-minute-delayed bars (the cause of the unusable Jul–Nov 2026 forward test).
 - Entry is MKT; `ENTRY SLIPPAGE` is logged in R. MKT vs LIMIT is an open decision pending slippage data.
 - No holiday / early-close calendar (as far as known).
+- **Two symbols since 2026-12-01.** `main.py` has one `InstrumentTrader` per symbol in `INSTRUMENTS` (session state, entries, exit detection, time exit and startup reconciliation are all per symbol) on one shared connection and `ibkr_trades.db`. Rule sets come from `config.rules_for()`: env-driven Config A unless the symbol is in `INSTRUMENT_RULES` (SPCX → `ORIGINAL_RULES`). To add a symbol: add it to `INSTRUMENT_CONFIG`, optionally to `INSTRUMENT_RULES`, and to `INSTRUMENTS`.
+- **Size cap**: a position is cut to `MAX_POSITION_NOTIONAL_MULT` × account value (default 2.0, `0` disables) and logged `SIZE CAPPED` — a tight candle stop at 1% risk can otherwise exceed buying power. Applies to TSLA too (its 2026-12-01 trade was 1.39×).
+- **Unresolved symbol**: if IB does not qualify the contract the symbol is logged `DISABLED` at startup and skipped; the others trade.
+- **Candle polling**: after a bar is processed, no candle request is sent until 5 minutes after that bar's close (the next bar cannot be complete sooner). Stale or delayed bars are still re-polled every loop.
+- The time exit cancels the bracket's stop and target before sending the closing market order (`close_position()`), so no child order is left working.
 
 ## Deployment
 
@@ -128,9 +133,27 @@ are stale — SSH into the droplet to see live state. Supervisor is **systemd**.
 | `ms-orb-ibkr` | `/opt/ms-orb-ibkr/` | `ibkr_bot/` |
 | `ms-orb-oanda-orderflow` | — (not deployed) | `oanda_bot_orderflow/` |
 
-State as of 2026-11-22: `ms-orb-oanda` and `ms-orb-filtered` running single-entry / Tokyo+NY
-(deployed 2026-11-17); `ms-orb-ctrader` running FTMO trial #2; `ms-orb-ibkr` running and enabled
-on the new paper account (deployed 2026-11-22). It produced no forward data in its first week: no bars on Mon 2026-11-23, then the gateway was down 2026-11-24 → 11-30 (recovered 2026-11-30 22:20 UTC; 0 trades so far). cTrader fractional NAS sizing deployed 2026-11-30.
+State as of 2026-12-01: `ms-orb-oanda` and `ms-orb-filtered` running single-entry / Tokyo+NY
+(deployed 2026-11-17); `ms-orb-ctrader` running FTMO trial #2 (fractional NAS sizing deployed 2026-11-30);
+`ms-orb-ibkr` running TSLA + SPCX on paper account DUR381466 (SPCX code deployed 2026-12-01 22:39 UTC,
+commit 0d0633d).
+
+IBKR forward test so far: no data in the first week (no bars Mon 2026-11-23, gateway down 2026-11-24 → 11-30).
+**First clean session 2026-12-01**: 08:30 NY gateway restart fired, 77 real-time bars, one TSLA trade —
+LONG 3,293 @ 423.17 at 11:05 NY (range 421.07 / 413.13, SL 420.10, TP 432.25, slippage +0.01R), closed by the
+15:55 time exit at 424.13, recorded +$3,171 / +0.31R. SPCX's first session is 2026-12-02.
+
+Open on the IBKR bot (2026-12-01):
+- **P&L mismatch on that trade, unresolved**: account value rose only +$2,389 (1,000,666.52 at the 08:31 start →
+  1,003,055.84 after) against the recorded +$3,171, and the last closing fills in the log work out near 423.5–423.6,
+  below the 424.13 average the bot logged. `bash tsla_fills_check.sh` totals the fills; not run yet.
+- **SPCX identity not confirmed**: IB resolved the ticker to one contract (conId 890493863) but the company name
+  has not been checked (`reqContractDetails`). Real-time data and shortability for SPCX on the paper account are
+  also unknown until its first session.
+- Gateway 10.50.1h has not yet been through an 08:30 NY restart or a session; whether 10.50 clears IB's
+  2026-12-15 cutoff is not confirmed (only that 10.37 was the version being dropped).
+- `tsla_status.sh` startup-settings section predates the two-symbol log lines; the startup check is
+  `grep -E 'Instruments:|rules \||Contract|DISABLED' /var/log/ms-orb-ibkr.log | tail`.
 
 **Logs.** `ms-orb-oanda` and `ms-orb-filtered` log to the **systemd journal** on the droplet
 (`journalctl -u <svc>`; scanning 7 days is slow). `ms-orb-ibkr`, `ms-orb-ctrader` and `ms-orb-ctrader-orb` log to
