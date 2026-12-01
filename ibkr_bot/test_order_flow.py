@@ -16,6 +16,13 @@ Covers the failures found in the 2026-11-17 audit of the paper bot:
   6. An unexplained position blocks new entries; stale orders are cancelled
      at startup; a position with its bracket working is adopted.
   7. The time exit waits for the closing fill and records its real price.
+
+Two instruments (2026-12-01, SPCX added on the original rules):
+  8. Each instrument has its own trader and rule set; a position in one does
+     not block or close the other.
+  9. A position larger than MAX_POSITION_NOTIONAL_MULT x account is cut.
+ 10. A symbol IB cannot resolve is disabled; the other keeps trading.
+ 11. Candles are not re-requested until the next bar can be complete.
 """
 
 import os
@@ -42,6 +49,8 @@ os.environ.update(
     HTF_ALIGN="true",
     HTF_EMA_PERIOD="100",
     FIRST_BREAKOUT_ONLY="true",
+    INSTRUMENTS="TSLA,SPCX",
+    MAX_POSITION_NOTIONAL_MULT="2.0",
 )
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -82,6 +91,8 @@ class FakeIB:
         self.connected = True
         self.position_units = 0
         self.avg_cost = 0.0
+        self.other_positions = {}  # symbol -> signed units (besides TSLA)
+        self.unknown_symbols = set()
         self.day_fills = []
         self.cancelled_ids = []
         self.on_sleep = None      # callable(fake) run on every sleep
@@ -128,15 +139,20 @@ class FakeIB:
         return self.connected
 
     def positions(self):
-        if self.position_units == 0:
-            return []
-        return [types.SimpleNamespace(contract=types.SimpleNamespace(symbol="TSLA"),
-                                      position=self.position_units, avgCost=self.avg_cost)]
+        out = [types.SimpleNamespace(contract=types.SimpleNamespace(symbol=sym),
+                                     position=units, avgCost=0.0)
+               for sym, units in self.other_positions.items() if units]
+        if self.position_units != 0:
+            out.append(types.SimpleNamespace(contract=types.SimpleNamespace(symbol="TSLA"),
+                                             position=self.position_units, avgCost=self.avg_cost))
+        return out
 
     def fills(self):
         return self.day_fills
 
     def qualifyContracts(self, contract):
+        if contract.symbol in self.unknown_symbols:
+            return []
         return [contract]
 
     def accountSummary(self):
@@ -249,14 +265,19 @@ class TestExitDetection(unittest.TestCase):
         self.assertIsNone(client.get_exit_fill("TSLA", entry_action="BUY"))
 
 
-def make_bot():
+def make_full_bot():
     bot = bot_main.TradingBot(dry_run=False)
     bot.client.ib = FakeIB()
     return bot
 
 
-def make_signal(direction=Direction.LONG):
-    rng = OpeningRange(session=SessionName.NY, instrument="TSLA", high=100.0, low=98.0,
+def make_bot(instrument="TSLA"):
+    """The trader for one instrument (shares the bot's client)."""
+    return make_full_bot().traders[instrument]
+
+
+def make_signal(direction=Direction.LONG, instrument="TSLA"):
+    rng = OpeningRange(session=SessionName.NY, instrument=instrument, high=100.0, low=98.0,
                        start_time=datetime.now(), end_time=datetime.now())
     if direction == Direction.LONG:
         entry, sl, tp = 100.5, 99.5, 103.5
@@ -264,7 +285,7 @@ def make_signal(direction=Direction.LONG):
         entry, sl, tp = 97.5, 98.5, 94.5
     candle = ic.Candle(time=datetime.now(), open=entry, high=entry, low=entry,
                        close=entry, volume=1, complete=True)
-    return BreakoutSignal(session=SessionName.NY, instrument="TSLA", direction=direction,
+    return BreakoutSignal(session=SessionName.NY, instrument=instrument, direction=direction,
                           entry_price=entry, stop_loss=sl, take_profit=tp, opening_range=rng,
                           signal_time=datetime.now(), breakout_candle=candle,
                           risk_per_unit=abs(entry - sl), rr_target=3.0)
@@ -449,6 +470,132 @@ class TestStartupReconcile(unittest.TestCase):
         self.assertEqual(bot._open_position["take_profit"], 94.5)
         self.assertEqual(bot.session_manager.context.state, SessionState.IN_TRADE)
         self.assertEqual(fake.cancelled_ids, [])
+
+
+class TestTwoInstruments(unittest.TestCase):
+    def test_each_instrument_has_its_own_rules(self):
+        bot = make_full_bot()
+        self.assertEqual(list(bot.traders), ["TSLA", "SPCX"])
+        tsla, spcx = bot.traders["TSLA"].rules, bot.traders["SPCX"].rules
+        self.assertEqual((tsla.stop_mode, tsla.rr_target, tsla.htf_align, tsla.first_breakout_only),
+                         ("atr", 3.0, True, True))
+        self.assertEqual((spcx.stop_mode, spcx.rr_target, spcx.htf_align, spcx.first_breakout_only,
+                          spcx.max_trades_per_session),
+                         ("candle", 5.0, False, False, 1))
+        self.assertIs(bot.traders["SPCX"].session_manager.rules, spcx)
+
+    def test_tsla_position_does_not_block_or_close_spcx(self):
+        bot = make_full_bot()
+        fake = bot.client.ib
+        tsla, spcx = bot.traders["TSLA"], bot.traders["SPCX"]
+
+        # TSLA trade opens
+        sig_t = make_signal()
+        arm_session(tsla, sig_t)
+        fake.on_sleep = lambda f: f.trades[0].fill(100.60)
+        tsla._on_signal(sig_t)
+        fake.position_units = tsla._open_position["units"]
+
+        # SPCX short opens while TSLA is held
+        sig_s = make_signal(Direction.SHORT, instrument="SPCX")
+        ctx_s = arm_session(spcx, sig_s)
+        fake.on_sleep = lambda f: f.trades[3].fill(97.45)
+        spcx._on_signal(sig_s)
+        fake.on_sleep = None
+        self.assertIsNotNone(spcx._open_position)
+        self.assertIsNone(spcx._blocked_reason)
+        self.assertEqual(fake.trades[3].contract.symbol, "SPCX")
+        self.assertEqual(fake.trades[3].order.action, "SELL")
+        fake.other_positions["SPCX"] = -spcx._open_position["units"]
+
+        # SPCX stops out: only SPCX is released, TSLA stays tracked and its
+        # bracket is untouched
+        fake.trades[5].fill(98.52)
+        fake.other_positions["SPCX"] = 0
+        spcx._check_position()
+        tsla._check_position()
+        self.assertIsNone(spcx._open_position)
+        self.assertEqual(ctx_s.state, SessionState.SESSION_CLOSED)
+        self.assertIsNotNone(tsla._open_position)
+        self.assertIn("TSLA", bot.client._brackets)
+        self.assertNotIn("SPCX", bot.client._brackets)
+        self.assertEqual(fake.cancelled_ids, [])
+
+        import sqlite3
+        con = sqlite3.connect(os.environ["DB_PATH"])
+        inst, exit_price, reason = con.execute(
+            "SELECT instrument, exit_price, exit_reason FROM trades "
+            "WHERE exit_price IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+        con.close()
+        self.assertEqual((inst, exit_price, reason), ("SPCX", 98.52, "stop"))
+
+    def test_tight_stop_size_is_capped(self):
+        """$0.05 stop on a $100 stock at 1% of $1M asks for 200,000 shares
+        ($20M); the cap is 2x account value = 20,000 shares."""
+        spcx = make_bot("SPCX")
+        fake = spcx.client.ib
+        sig = make_signal(instrument="SPCX")
+        sig.entry_price, sig.stop_loss, sig.take_profit = 100.00, 99.95, 100.25
+        arm_session(spcx, sig)
+        fake.on_sleep = lambda f: f.trades[0].fill(100.00)
+        spcx._on_signal(sig)
+        self.assertEqual(fake.trades[0].order.totalQuantity, 20000)
+        self.assertEqual(spcx._open_position["units"], 20000)
+
+    def test_normal_size_is_not_capped(self):
+        tsla = make_bot()
+        fake = tsla.client.ib
+        sig = make_signal()                        # $1 stop -> 10,000 shares = $1.005M
+        arm_session(tsla, sig)
+        fake.on_sleep = lambda f: f.trades[0].fill(100.50)
+        tsla._on_signal(sig)
+        self.assertEqual(fake.trades[0].order.totalQuantity, 10000)
+
+    def test_unknown_symbol_is_disabled_and_other_keeps_going(self):
+        bot = make_full_bot()
+        fake = bot.client.ib
+        fake.unknown_symbols.add("SPCX")
+        for trader in bot.traders.values():
+            trader.start()
+        tsla, spcx = bot.traders["TSLA"], bot.traders["SPCX"]
+        self.assertIsNone(tsla.disabled_reason)
+        self.assertIsNotNone(spcx.disabled_reason)
+
+        asked = []
+        bot.client.get_latest_complete_candle = lambda inst, *a, **k: asked.append(inst)
+        for trader in bot.traders.values():
+            trader.step()
+        self.assertEqual(asked, ["TSLA"])
+
+
+class TestCandlePolling(unittest.TestCase):
+    def test_no_request_until_next_bar_can_be_complete(self):
+        bot = make_bot()
+        now = [bot_main.NY_TZ.localize(datetime(2026, 11, 18, 10, 30, 10))]
+        bot._get_current_time_ny = lambda: now[0]
+        bot.session_manager.is_session_active = lambda: True
+        bot.session_manager.process_candle = lambda c: None
+        bar = lambda h, m: ic.Candle(time=bot_main.NY_TZ.localize(datetime(2026, 11, 18, h, m)),
+                                     open=1, high=1, low=1, close=1, volume=1, complete=True)
+        calls = []
+
+        def latest(*a, **k):
+            calls.append(now[0])
+            return bar(10, 25) if now[0].minute < 35 else bar(10, 30)
+        bot.client.get_latest_complete_candle = latest
+
+        bot._process_candles()                     # 10:30:10 -> gets the 10:25 bar
+        self.assertEqual(len(calls), 1)
+        for sec in (20, 30, 59):                   # same 5 minutes: no request
+            now[0] = now[0].replace(second=sec)
+            bot._process_candles()
+        now[0] = bot_main.NY_TZ.localize(datetime(2026, 11, 18, 10, 34, 50))
+        bot._process_candles()
+        self.assertEqual(len(calls), 1)
+        now[0] = bot_main.NY_TZ.localize(datetime(2026, 11, 18, 10, 35, 5))
+        bot._process_candles()                     # next bar can be complete now
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(bot._last_candle_time, bar(10, 30).time)
 
 
 if __name__ == "__main__":

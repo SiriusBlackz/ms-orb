@@ -10,6 +10,11 @@ Covers (must match `oanda_bot/backtest.py --config-a`, NY session):
   4. An HTF-aligned breakout gets a 1.5xATR stop and 3:1 target.
   5. An indicator-fetch failure rejects the signal (no trade).
   6. ANY exit (stop included) closes the session — no re-entry.
+
+SPCX runs the original rules (config.ORIGINAL_RULES):
+  7. Breakout-candle stop and 5:1 target, no HTF filter, no indicator fetch.
+  8. Shorts are taken (both directions).
+  9. One trade per session: a stop-out closes the session.
 """
 
 import os
@@ -112,8 +117,8 @@ class FakeClock:
         self.now = ny(9, 30)
 
 
-def build_manager(client=None):
-    mgr = SessionManager(instrument="TSLA", client=client or FakeClient())
+def build_manager(client=None, instrument="TSLA"):
+    mgr = SessionManager(instrument=instrument, client=client or FakeClient())
     clock = FakeClock()
     mgr.get_current_time_ny = lambda: clock.now
     return mgr, clock
@@ -257,6 +262,54 @@ class TestNoReentry(unittest.TestCase):
             "stop exit re-armed the session — first-breakout-only is broken",
         )
         self.assertEqual(ctx.trade_count, 1)
+
+
+class TestOriginalRulesSPCX(unittest.TestCase):
+
+    def _breakout(self, high, low, close, history_price):
+        """History is deliberately on the WRONG side of the close and the
+        client would serve it; the original rules must not look at it."""
+        breakout = make_candle(10, 5, high=high, low=low, close=close)
+        history = flat_history(history_price, end_hour=10, end_minute=5)
+        history[-1] = breakout
+        client = FakeClient(history=history)
+        mgr, clock = build_manager(client, instrument="SPCX")
+        feed_ny_range(mgr, clock)
+        clock.now = ny(10, 10)
+        return mgr, mgr.process_candle(breakout), client
+
+    def test_long_gets_candle_stop_and_5r_without_htf(self):
+        mgr, signal, client = self._breakout(high=436.5, low=434.0, close=436.0,
+                                             history_price=500.0)
+        self.assertIsNotNone(signal, "HTF filter was applied to SPCX")
+        self.assertEqual(signal.direction, Direction.LONG)
+        self.assertEqual(signal.stop_loss, 434.0)            # breakout candle low
+        self.assertAlmostEqual(signal.take_profit, 436.0 + 5 * 2.0)
+        self.assertEqual(client.calls, 0, "indicator history was fetched")
+        self.assertEqual(mgr.context.state, SessionState.IN_TRADE)
+
+    def test_short_is_taken(self):
+        mgr, signal, client = self._breakout(high=424.5, low=422.5, close=423.0,
+                                             history_price=300.0)
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.direction, Direction.SHORT)
+        self.assertEqual(signal.stop_loss, 424.5)            # breakout candle high
+        self.assertAlmostEqual(signal.take_profit, 423.0 - 5 * 1.5)
+
+    def test_stop_out_closes_session_one_trade_only(self):
+        mgr, signal, client = self._breakout(high=436.5, low=434.0, close=436.0,
+                                             history_price=430.0)
+        self.assertIsNotNone(signal)
+        mgr.get_current_time_ny = lambda: ny(10, 20)
+        mgr.handle_trade_exit("stop", 434.0)
+        self.assertEqual(mgr.context.state, SessionState.SESSION_CLOSED)
+        self.assertEqual(mgr.context.trade_count, 1)
+        self.assertFalse(mgr.context.can_trade)
+
+    def test_tsla_still_config_a(self):
+        mgr, clock = build_manager()
+        self.assertEqual((mgr.rules.stop_mode, mgr.rules.rr_target, mgr.rules.htf_align),
+                         ("atr", 3.0, True))
 
 
 if __name__ == "__main__":

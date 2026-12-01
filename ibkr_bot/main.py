@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """MS-ORB IBKR Trading Bot - Main entry point.
 
-Live trading bot for TSLA via Interactive Brokers (ib_insync).
-Implements the Multi-Session Opening Range Breakout strategy.
-NY session only.
+Live trading bot for US stocks via Interactive Brokers (ib_insync).
+Implements the Multi-Session Opening Range Breakout strategy, NY session only.
+One InstrumentTrader per symbol in config.INSTRUMENTS (TSLA on Config A,
+SPCX on the original rules); they share one IBKR connection and trade DB.
 """
 
 import argparse
@@ -19,13 +20,14 @@ from typing import Optional
 import pytz
 
 from config import (
-    INSTRUMENT,
+    INSTRUMENTS,
     LOG_DIR,
     LOG_LEVEL,
     SESSIONS,
     SessionName,
     TradingConfig,
     TIMEZONE,
+    rules_for,
 )
 from ibkr_client import IBKRClient, Candle
 from session_manager import SessionManager, SessionState
@@ -51,42 +53,32 @@ logger = logging.getLogger(__name__)
 NY_TZ = pytz.timezone(TIMEZONE)
 
 
-class TradingBot:
-    """Main IBKR trading bot orchestrator."""
+class InstrumentTrader:
+    """Everything the bot does for ONE instrument: session state, entries,
+    exit detection, time exit and startup reconciliation."""
 
-    def __init__(self, dry_run: bool = False):
-        """Initialize trading bot.
-
-        Args:
-            dry_run: If True, don't place real orders.
-        """
-        self.instrument = INSTRUMENT
+    def __init__(self, instrument: str, client: IBKRClient,
+                 trade_logger: TradeLogger, dry_run: bool = False):
+        self.instrument = instrument
+        self.client = client
+        self.trade_logger = trade_logger
         self.dry_run = dry_run
-        self._running = False
-        self._shutdown_requested = False
+        self.rules = rules_for(instrument)
+        # Set when IB cannot resolve the symbol; the instrument is then skipped.
+        self.disabled_reason: Optional[str] = None
 
-        # Validate config
-        errors = TradingConfig.validate()
-        if errors:
-            for error in errors:
-                logger.error(f"Config error: {error}")
-            raise ValueError("Configuration validation failed")
-
-        # Initialize components
-        self.client = IBKRClient()
-        self.trade_logger = TradeLogger()
-
-        # Session manager for TSLA
         self.session_manager = SessionManager(
             instrument=self.instrument,
             client=self.client,
             on_signal=self._on_signal,
             on_trade_closed=self._on_trade_closed,
+            rules=self.rules,
         )
 
         # Track open position
         self._open_position: Optional[dict] = None
         self._last_candle_time: Optional[datetime] = None
+        self._last_candle: Optional[Candle] = None
 
         # Consecutive loops on which the broker reported us flat while we
         # still track a position but no closing fill could be found.
@@ -96,7 +88,7 @@ class TradingBot:
         self._blocked_reason: Optional[str] = None
 
         logger.info(f"IBKR Trading bot initialized for {self.instrument}")
-        logger.info(f"Dry run mode: {self.dry_run}")
+        logger.info(f"{self.instrument} rules | {self.rules.describe()}")
 
     def _get_current_time_ny(self) -> datetime:
         """Get current time in New York timezone."""
@@ -137,6 +129,19 @@ class TradingBot:
             entry_price=signal.entry_price,
             stop_price=signal.stop_loss,
         )
+
+        # Keep the position within buying power (tight candle stops).
+        cap_mult = TradingConfig.MAX_POSITION_NOTIONAL_MULT
+        if cap_mult and signal.entry_price > 0:
+            max_units = int(balance * cap_mult / signal.entry_price)
+            if units > max_units:
+                risk_pct = max_units * abs(signal.entry_price - signal.stop_loss) / balance
+                logger.warning(
+                    f"SIZE CAPPED | {self.instrument} | {units} -> {max_units} shares "
+                    f"({cap_mult:g}x account value); risk on this trade {risk_pct:.2%} "
+                    f"instead of {TradingConfig.RISK_PER_TRADE:.2%}"
+                )
+                units = max_units
 
         if units <= 0:
             logger.warning("Position size is 0, skipping trade")
@@ -401,8 +406,16 @@ class TradingBot:
             return None
 
     def _process_candles(self) -> None:
-        """Fetch and process latest candles for TSLA."""
+        """Fetch and process the latest candle for this instrument."""
         try:
+            # The bar after the one already processed cannot be complete until
+            # 5 minutes after that one closed; do not ask IB before then
+            # (keeps the request rate flat as instruments are added).
+            if self._last_candle is not None:
+                since_close = self._candle_lag_seconds(self._last_candle)
+                if since_close is not None and 0 <= since_close < 300:
+                    return
+
             candle = self.client.get_latest_complete_candle(
                 self.instrument,
                 TradingConfig.CANDLE_GRANULARITY,
@@ -416,6 +429,7 @@ class TradingBot:
                 return
 
             self._last_candle_time = candle.time
+            self._last_candle = candle
 
             # How late is this bar? (seconds since its close)
             lag = self._candle_lag_seconds(candle)
@@ -443,9 +457,10 @@ class TradingBot:
             logger.error(f"Error processing candles for {self.instrument}: {e}")
 
     def _log_status(self) -> None:
-        """Log current bot status."""
-        now = self._get_current_time_ny()
-        logger.info(f"=== Status at {now.strftime('%Y-%m-%d %H:%M:%S %Z')} ===")
+        """Log this instrument's status lines."""
+        if self.disabled_reason:
+            logger.critical(f"{self.instrument} | DISABLED | {self.disabled_reason}")
+            return
 
         status = self.session_manager.get_status()
         for session_name, session_status in status.items():
@@ -468,15 +483,77 @@ class TradingBot:
                 f"{pos['direction'].value} {pos['units']} shares @ {pos['entry_price']:.2f}"
             )
 
+    def start(self) -> None:
+        """Check the contract and reconcile with the account (once connected)."""
+        if not self.client.is_tradable(self.instrument):
+            self.disabled_reason = "IB did not resolve the symbol to a contract"
+            logger.critical(
+                f"{self.instrument} | DISABLED | {self.disabled_reason} - "
+                f"no data is requested and no orders are sent for it"
+            )
+            return
+        self._reconcile_on_start()
+
+    def step(self) -> None:
+        """One pass of the main loop for this instrument."""
+        if self.disabled_reason:
+            return
+        self._process_candles()
+        self._check_position()
+        self._check_time_exit()
+
+
+class TradingBot:
+    """Main IBKR trading bot orchestrator."""
+
+    def __init__(self, dry_run: bool = False):
+        """Initialize trading bot.
+
+        Args:
+            dry_run: If True, don't place real orders.
+        """
+        self.dry_run = dry_run
+        self._running = False
+        self._shutdown_requested = False
+
+        # Validate config
+        errors = TradingConfig.validate()
+        if errors:
+            for error in errors:
+                logger.error(f"Config error: {error}")
+            raise ValueError("Configuration validation failed")
+
+        # Shared components
+        self.client = IBKRClient()
+        self.trade_logger = TradeLogger()
+
+        # One trader per instrument, in INSTRUMENTS order
+        self.traders: dict[str, InstrumentTrader] = {
+            inst: InstrumentTrader(inst, self.client, self.trade_logger, dry_run)
+            for inst in INSTRUMENTS
+        }
+        logger.info(f"Dry run mode: {self.dry_run}")
+
+    def _get_current_time_ny(self) -> datetime:
+        """Get current time in New York timezone."""
+        return datetime.now(NY_TZ)
+
+    def _log_status(self) -> None:
+        """Log current bot status."""
+        now = self._get_current_time_ny()
+        logger.info(f"=== Status at {now.strftime('%Y-%m-%d %H:%M:%S %Z')} ===")
+        for trader in self.traders.values():
+            trader._log_status()
+
     def run(self) -> None:
         """Run the main trading loop."""
         logger.info("=" * 60)
         logger.info("MS-ORB IBKR Trading Bot Starting")
-        logger.info(f"Instrument: {self.instrument}")
+        logger.info(f"Instruments: {', '.join(self.traders)}")
         logger.info(f"Connection: {TradingConfig.IBKR_HOST}:{TradingConfig.IBKR_PORT}")
         logger.info(f"Risk per trade: {TradingConfig.RISK_PER_TRADE:.1%}")
-        logger.info(f"RR Target: {TradingConfig.RR_TARGET}")
-        logger.info(f"Max trades per session: {TradingConfig.MAX_TRADES_PER_SESSION}")
+        for trader in self.traders.values():
+            logger.info(f"{trader.instrument} rules | {trader.rules.describe()}")
         logger.info("=" * 60)
 
         # Connect to IBKR
@@ -488,8 +565,14 @@ class TradingBot:
             logger.error("IBKR connection test failed")
             return
 
-        # Reconcile with whatever the account already holds / has working
-        self._reconcile_on_start()
+        # Check each contract and reconcile with whatever the account
+        # already holds / has working. One instrument failing must not
+        # stop the others.
+        for trader in self.traders.values():
+            try:
+                trader.start()
+            except Exception as e:
+                logger.error(f"Startup failed for {trader.instrument}: {e}", exc_info=True)
 
         self._running = True
         last_status_log = datetime.now()
@@ -507,23 +590,29 @@ class TradingBot:
                             logger.critical("All reconnect attempts exhausted, shutting down")
                             break
                         # Re-check position state after reconnect (may have filled/closed while disconnected)
-                        self._check_position()
+                        for trader in self.traders.values():
+                            if not trader.disabled_reason:
+                                trader._check_position()
+                except Exception as e:
+                    logger.error(f"Error in main loop: {e}", exc_info=True)
 
-                    # Process candles
-                    self._process_candles()
+                # Candles, position check and time exit, per instrument
+                for trader in self.traders.values():
+                    try:
+                        trader.step()
+                    except Exception as e:
+                        logger.error(
+                            f"Error in main loop for {trader.instrument}: {e}", exc_info=True
+                        )
 
-                    # Check position
-                    self._check_position()
-
-                    # Check time exit
-                    self._check_time_exit()
-
+                try:
                     # Log status periodically
                     if datetime.now() - last_status_log > status_interval:
-                        self._refresh_block()
+                        for trader in self.traders.values():
+                            if not trader.disabled_reason:
+                                trader._refresh_block()
                         self._log_status()
                         last_status_log = datetime.now()
-
                 except Exception as e:
                     logger.error(f"Error in main loop: {e}", exc_info=True)
 
@@ -558,7 +647,7 @@ class TradingBot:
 
 def main():
     """Main entry point."""
-    parser = argparse.ArgumentParser(description="MS-ORB IBKR Trading Bot (TSLA)")
+    parser = argparse.ArgumentParser(description="MS-ORB IBKR Trading Bot (US stocks, NY session)")
     parser.add_argument(
         "--dry-run",
         action="store_true",

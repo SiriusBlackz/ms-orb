@@ -1,6 +1,11 @@
-"""Session state machine for the MS-ORB IBKR bot (Config-A rules).
+"""Session state machine for the MS-ORB IBKR bot.
 
-NY session only for TSLA. Config-A semantics (match backtest.py --config-a):
+NY session only, one manager per instrument. The rule set comes from
+config.rules_for(instrument): Config A for TSLA (below), the original M5
+rules for SPCX (breakout-candle stop, 5:1, no HTF filter, any breakout
+direction, one trade per session).
+
+Config-A semantics (match backtest.py --config-a):
 - Only the session's FIRST breakout signal is eligible; if it fails the HTF
   filter the session closes with no trade, and there is no re-entry after
   any exit.
@@ -24,8 +29,10 @@ from config import (
     SessionConfig,
     SessionName,
     SESSIONS,
+    StrategyRules,
     TradingConfig,
     TIMEZONE,
+    rules_for,
 )
 from indicators import compute_atr_series, compute_ema_series, value_at_or_last
 from strategy import (
@@ -79,6 +86,7 @@ class SessionContext:
     current_trade: Optional[TradeRecord] = None
     current_trade_id: Optional[str] = None
     last_candle_time: Optional[datetime] = None
+    max_trades: int = TradingConfig.MAX_TRADES_PER_SESSION
 
     @property
     def trade_count(self) -> int:
@@ -88,7 +96,7 @@ class SessionContext:
     @property
     def can_trade(self) -> bool:
         """Check if more trades are allowed this session."""
-        return self.trade_count < TradingConfig.MAX_TRADES_PER_SESSION
+        return self.trade_count < self.max_trades
 
     def reset(self) -> None:
         """Reset context for a new session."""
@@ -104,7 +112,7 @@ class SessionContext:
 
 
 class SessionManager:
-    """Manages the state machine for TSLA in NY session."""
+    """Manages the NY-session state machine for one instrument."""
 
     def __init__(
         self,
@@ -112,14 +120,20 @@ class SessionManager:
         client: IBKRClient,
         on_signal: Optional[Callable[[BreakoutSignal], None]] = None,
         on_trade_closed: Optional[Callable[[TradeRecord], None]] = None,
+        rules: Optional[StrategyRules] = None,
     ):
         self.instrument = instrument
         self.client = client
         self.on_signal = on_signal
         self.on_trade_closed = on_trade_closed
+        self.rules = rules or rules_for(instrument)
 
         # Single context for NY session
-        self.context = SessionContext(session=SessionName.NY, instrument=instrument)
+        self.context = SessionContext(
+            session=SessionName.NY,
+            instrument=instrument,
+            max_trades=self.rules.max_trades_per_session,
+        )
         self._last_check_time: Optional[datetime] = None
 
     def get_current_time_ny(self) -> datetime:
@@ -218,7 +232,7 @@ class SessionManager:
                 if ctx.opening_range:
                     ctx.breakout_detector = BreakoutDetector(
                         ctx.opening_range,
-                        rr_target=TradingConfig.RR_TARGET,
+                        rr_target=self.rules.rr_target,
                     )
                     ctx.state = SessionState.WATCHING_FOR_BREAKOUT
                     logger.info(
@@ -239,7 +253,7 @@ class SessionManager:
             if ctx.can_trade and self._is_in_entry_window(current_time):
                 signal = ctx.breakout_detector.check_breakout(candle)
                 if signal:
-                    signal = self._apply_config_a_rules(ctx, signal, candle)
+                    signal = self._apply_rules(ctx, signal, candle)
                 if signal:
                     ctx.current_trade = TradeRecord(
                         direction=signal.direction,
@@ -367,24 +381,30 @@ class SessionManager:
                 reason == "stop"
                 and ctx.can_trade
                 and ctx.breakout_detector
-                and not TradingConfig.FIRST_BREAKOUT_ONLY
+                and not self.rules.first_breakout_only
             ):
                 ctx.state = SessionState.WATCHING_FOR_BREAKOUT
                 logger.info(
                     f"[NY] {self.instrument} -> WATCHING_FOR_BREAKOUT "
-                    f"(re-entry after stop, trades: {ctx.trade_count}/{TradingConfig.MAX_TRADES_PER_SESSION})"
+                    f"(re-entry after stop, trades: {ctx.trade_count}/{ctx.max_trades})"
                 )
             else:
                 ctx.state = SessionState.SESSION_CLOSED
                 logger.info(f"[NY] {self.instrument} -> SESSION_CLOSED ({reason} exit)")
 
-    def _apply_config_a_rules(
+    def _apply_rules(
         self,
         ctx: SessionContext,
         signal: BreakoutSignal,
         candle: Candle,
     ) -> Optional[BreakoutSignal]:
-        """Apply the Config-A gates to a raw breakout signal.
+        """Apply this instrument's gates to a raw breakout signal.
+
+        With no HTF filter and a breakout-candle stop (original rules) the
+        raw signal is already final: stop at the candle's low/high, target at
+        RR_TARGET, and no indicator history is needed.
+
+        Config A:
 
         1. HTF filter: candle close on the trend side of EMA100.
         2. ATR stop: SL = entry -/+ ATR_STOP_MULT x ATR14, TP at RR_TARGET
@@ -395,6 +415,10 @@ class SessionManager:
         A rejected first breakout closes the session (Config A trades only
         the session's first signal).
         """
+        rules = self.rules
+        if not rules.htf_align and rules.stop_mode != "atr":
+            return signal
+
         indicators = self._fetch_indicators(signal, candle)
         if indicators is None:
             logger.error(
@@ -405,7 +429,7 @@ class SessionManager:
             return None
         atr_value, ema_value = indicators
 
-        if TradingConfig.HTF_ALIGN:
+        if rules.htf_align:
             aligned = ema_value is not None and (
                 (signal.direction == Direction.LONG and candle.close > ema_value)
                 or (signal.direction == Direction.SHORT and candle.close < ema_value)
@@ -420,7 +444,7 @@ class SessionManager:
                 self._reject_first_breakout(ctx, signal)
                 return None
 
-        if TradingConfig.STOP_MODE == "atr":
+        if rules.stop_mode == "atr":
             range_size = ctx.opening_range.range_size if ctx.opening_range else None
             base = atr_value if atr_value else range_size
             if not base or base <= 0:
@@ -430,14 +454,14 @@ class SessionManager:
                 )
                 self._reject_first_breakout(ctx, signal)
                 return None
-            stop_dist = TradingConfig.ATR_STOP_MULT * base
+            stop_dist = rules.atr_stop_mult * base
             entry = signal.entry_price
             if signal.direction == Direction.LONG:
                 stop_loss = entry - stop_dist
-                take_profit = entry + TradingConfig.RR_TARGET * stop_dist
+                take_profit = entry + rules.rr_target * stop_dist
             else:
                 stop_loss = entry + stop_dist
-                take_profit = entry - TradingConfig.RR_TARGET * stop_dist
+                take_profit = entry - rules.rr_target * stop_dist
             signal = BreakoutSignal(
                 session=signal.session,
                 instrument=signal.instrument,
@@ -449,7 +473,7 @@ class SessionManager:
                 signal_time=signal.signal_time,
                 breakout_candle=signal.breakout_candle,
                 risk_per_unit=stop_dist,
-                rr_target=TradingConfig.RR_TARGET,
+                rr_target=rules.rr_target,
             )
             logger.info(
                 f"[NY] {self.instrument} ATR stop applied | "
@@ -498,7 +522,7 @@ class SessionManager:
 
     def _reject_first_breakout(self, ctx: SessionContext, signal: BreakoutSignal) -> None:
         """A rejected signal under first-breakout-only closes the session."""
-        if TradingConfig.FIRST_BREAKOUT_ONLY:
+        if self.rules.first_breakout_only:
             ctx.state = SessionState.SESSION_CLOSED
             logger.info(
                 f"[NY] {self.instrument} -> SESSION_CLOSED "

@@ -93,8 +93,9 @@ class IBKRClient:
         self.ib = IB()
         self._connected = False
 
-        # Cache the TSLA contract
+        # Cached contracts per instrument, and the ones IB could not resolve
         self._contracts: dict[str, Contract] = {}
+        self._unqualified: set[str] = set()
 
         # Live bracket per instrument: parent/take-profit/stop Trade objects
         # plus entry action and time, used to read the real exit fill.
@@ -192,6 +193,7 @@ class IBKRClient:
                 )
                 self._connected = True
                 self._contracts = {}  # Force re-qualification after reconnect
+                self._unqualified = set()
                 logger.info(f"Reconnected to IBKR on attempt {attempt}")
                 self._use_delayed_data_fallback()
                 return True
@@ -240,7 +242,18 @@ class IBKRClient:
 
         # Fallback: use unqualified
         self._contracts[instrument] = contract
+        self._unqualified.add(instrument)
+        logger.error(f"Contract NOT qualified by IB: {instrument}")
         return contract
+
+    def is_tradable(self, instrument: str) -> bool:
+        """True when IB resolved the symbol to exactly one contract."""
+        try:
+            self._get_contract(instrument)
+        except Exception as e:
+            logger.error(f"Contract lookup failed for {instrument}: {e}")
+            return False
+        return instrument not in self._unqualified
 
     def test_connection(self) -> bool:
         """Test API connection by fetching account info.

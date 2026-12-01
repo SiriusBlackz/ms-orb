@@ -1,8 +1,12 @@
-"""Configuration for the MS-ORB IBKR bot — Config-A strategy on TSLA.
+"""Configuration for the MS-ORB IBKR bot — US stocks, NY session only.
 
-TSLA only, NY session only. Config A (validated in oanda_bot/backtest.py
---config-a and on 4 years of TSLA 5-min data): first breakout only, HTF
-EMA100-aligned, 1.5xATR14 stop, 3:1 reward:risk.
+TSLA runs Config A (validated in oanda_bot/backtest.py --config-a and on 4
+years of TSLA 5-min data): first breakout only, HTF EMA100-aligned,
+1.5xATR14 stop, 3:1 reward:risk. These are the env-driven defaults below.
+
+SPCX (SpaceX, added 2026-12-01) runs the original M5 rules: breakout-candle
+stop, 5:1, one trade per session, no HTF filter, both directions. Not
+backtested (too little history). See INSTRUMENT_RULES.
 
 All times in New York timezone.
 """
@@ -52,8 +56,13 @@ SESSIONS = {
 }
 
 
-# Instrument
-INSTRUMENT = "TSLA"
+# Instruments traded (comma-separated env INSTRUMENTS). Each one gets its own
+# session state machine; they share the IBKR connection and the trade DB.
+INSTRUMENTS = [
+    s.strip().upper()
+    for s in os.getenv("INSTRUMENTS", "TSLA,SPCX").split(",")
+    if s.strip()
+]
 
 # Instrument-specific configuration
 INSTRUMENT_CONFIG = {
@@ -63,6 +72,13 @@ INSTRUMENT_CONFIG = {
         "exchange": "SMART",
         "currency": "USD",
         "primary_exchange": "NASDAQ",
+        "min_trade_units": 1,
+    },
+    "SPCX": {
+        "display_name": "SpaceX",
+        "sec_type": "STK",
+        "exchange": "SMART",
+        "currency": "USD",
         "min_trade_units": 1,
     },
 }
@@ -89,6 +105,11 @@ class TradingConfig:
     # calendar days ~= 14 trading days ~= 1,090 bars — EMA100/ATR14 fully
     # converged, one reqHistoricalData call.
     INDICATOR_CANDLE_DURATION: str = os.getenv("INDICATOR_CANDLE_DURATION", "20 D")
+
+    # Largest position as a multiple of account value. A tight breakout-candle
+    # stop at 1% risk can ask for more shares than the account's buying power
+    # (IB then rejects the order); the size is cut to this instead. 0 disables.
+    MAX_POSITION_NOTIONAL_MULT: float = float(os.getenv("MAX_POSITION_NOTIONAL_MULT", "2.0"))
 
     # Polling intervals
     PRICE_POLL_INTERVAL: int = int(os.getenv("PRICE_POLL_INTERVAL", "10"))  # seconds
@@ -126,8 +147,74 @@ class TradingConfig:
             errors.append(f"ATR_STOP_MULT must be positive, got: {cls.ATR_STOP_MULT}")
         if cls.IBKR_PORT not in (7496, 7497, 4001, 4002):
             errors.append(f"IBKR_PORT should be 7496/7497 (TWS) or 4001/4002 (Gateway), got: {cls.IBKR_PORT}")
+        if cls.MAX_POSITION_NOTIONAL_MULT < 0:
+            errors.append(f"MAX_POSITION_NOTIONAL_MULT must be >= 0, got: {cls.MAX_POSITION_NOTIONAL_MULT}")
+        if not INSTRUMENTS:
+            errors.append("INSTRUMENTS is empty")
+        for inst in INSTRUMENTS:
+            if inst not in INSTRUMENT_CONFIG:
+                errors.append(f"Unknown instrument in INSTRUMENTS: {inst}")
+        if len(set(INSTRUMENTS)) != len(INSTRUMENTS):
+            errors.append(f"Duplicate instrument in INSTRUMENTS: {INSTRUMENTS}")
 
         return errors
+
+
+@dataclass(frozen=True)
+class StrategyRules:
+    """The rule set one instrument trades."""
+    name: str
+    rr_target: float
+    max_trades_per_session: int
+    stop_mode: str            # 'atr' or 'candle'
+    atr_stop_mult: float
+    htf_align: bool
+    first_breakout_only: bool
+
+    def describe(self) -> str:
+        stop = (f"{self.atr_stop_mult}xATR stop" if self.stop_mode == "atr"
+                else "breakout-candle stop")
+        return (
+            f"{self.name}: {stop}, RR {self.rr_target}, "
+            f"max {self.max_trades_per_session} trade(s)/session, "
+            f"HTF filter {'on' if self.htf_align else 'off'}, "
+            f"{'first breakout only' if self.first_breakout_only else 'any breakout'}"
+        )
+
+
+# Original M5 rules (AGENTS.md "Strategy rules"): breakout-candle stop, 5:1,
+# one trade per session, no HTF filter. Fixed here, not env-driven, so the
+# droplet .env (which pins Config A for TSLA) cannot turn them into a hybrid.
+ORIGINAL_RULES = StrategyRules(
+    name="original",
+    rr_target=5.0,
+    max_trades_per_session=1,
+    stop_mode="candle",
+    atr_stop_mult=1.5,
+    htf_align=False,
+    first_breakout_only=False,
+)
+
+# Instruments that do NOT use the env-driven default (Config A).
+INSTRUMENT_RULES = {
+    "SPCX": ORIGINAL_RULES,
+}
+
+
+def rules_for(instrument: str) -> StrategyRules:
+    """Rule set for an instrument: its override, else the env-driven default."""
+    override = INSTRUMENT_RULES.get(instrument)
+    if override is not None:
+        return override
+    return StrategyRules(
+        name="config-a (env)",
+        rr_target=TradingConfig.RR_TARGET,
+        max_trades_per_session=TradingConfig.MAX_TRADES_PER_SESSION,
+        stop_mode=TradingConfig.STOP_MODE,
+        atr_stop_mult=TradingConfig.ATR_STOP_MULT,
+        htf_align=TradingConfig.HTF_ALIGN,
+        first_breakout_only=TradingConfig.FIRST_BREAKOUT_ONLY,
+    )
 
 
 # Logging configuration

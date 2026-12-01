@@ -10,7 +10,8 @@ strategy across OANDA (FX/commodities/indices), IBKR (US equities) and cTrader (
 - `oanda_bot_orderflow/` — **CVD+ramp order flow variant**. Filters breakouts by range-period CVD alignment + pre-breakout volume ramp. **Not deployed** (local + git only).
 - `oanda_bot_configa/` — OANDA **Config-A** forward-test variant (first breakout only, HTF EMA100-aligned, 1.5×ATR14 stop, 3:1). Deployed 2026-07-05 as `ms-orb-configa`; droplet status not re-verified since.
 - `ctrader_bot/` — cTrader (FTMO) bot, Config A on `XAU_USD` + `NAS100_USD`, **Tokyo only**. **Deployed** as `ms-orb-ctrader`; FTMO trial #2 live since 2026-11-17. Do not run a local copy while the droplet one runs (token rotation conflict).
-- `ibkr_bot/` — IBKR bot, TSLA only, NY session only, **Config A** (RR 3, ATR stop — not the candle-stop/RR 5 rules below). **Deployed** as `ms-orb-ibkr`; rewritten 2026-11-17 (fill-based order handling, exit detection from fills, startup reconciliation, stale-data guard) and redeployed 2026-11-22 on a fresh IBKR paper account. Tests: `test_order_flow.py`, `test_session_manager.py`.
+  - The same code also runs as a **second instance, `ms-orb-ctrader-orb`** (built 2026-11-30, **not deployed yet**): TSLA + SpaceX (`SPCX`), NY session, **original M5 rules** (breakout-candle stop, RR 5, 1 trade per session, no HTF filter), SpaceX long-only. Everything is set in that instance's `.env` (`INSTRUMENTS`, `SYMBOL_MAP`, `ENABLED_SESSIONS=NY`, `STOP_MODE=candle`, `HTF_ALIGN=false`, `FIRST_BREAKOUT_ONLY=false`, `RR_TARGET=5.0`, `LONG_ONLY_INSTRUMENTS=SPCX`). Plan: when FTMO trial #2 ends, start a new FTMO trial for it and stop the XAU/NAS instance (FTMO allows one free trial at a time, and two instances on one cTrader login would invalidate each other's tokens). Tests: `test_session_manager.py`, `test_ctrader_client.py`.
+- `ibkr_bot/` — IBKR bot, NY session only, one trader per symbol in `INSTRUMENTS` (default `TSLA,SPCX`). **TSLA: Config A** (RR 3, ATR stop — not the candle-stop/RR 5 rules below). **SPCX (SpaceX): original rules**, both directions (candle stop, RR 5, 1 trade/session, no HTF filter; fixed in `config.py` `INSTRUMENT_RULES`, not env-driven) — deployed 2026-12-01 (IB resolved `SPCX` to conId 890493863; first session 2026-12-02), not backtested. Position size is capped at `MAX_POSITION_NOTIONAL_MULT` (default 2×) account value; a symbol IB cannot resolve is logged `DISABLED` and skipped. **Deployed** as `ms-orb-ibkr`; rewritten 2026-11-17 (fill-based order handling, exit detection from fills, startup reconciliation, stale-data guard) and redeployed 2026-11-22 on a fresh IBKR paper account. Tests: `test_order_flow.py`, `test_session_manager.py`.
 - `research/` — one-off research scripts and dated result folders (walk-forward, seasonality, forensics, FTMO Monte Carlo). See `research/README.md`.
 - `ms_orb_filter.pine` — TradingView Pine indicator (volume/ADX filter) used for manual chart overlay. Not consumed by the bots.
 
@@ -94,9 +95,9 @@ first breakout only, HTF EMA100 alignment, a 1.5×ATR14 stop and `RR_TARGET=3.0`
 | | OANDA | IBKR |
 |---|---|---|
 | API | `oandapyV20` REST | `ib_insync` |
-| Instruments | `XAU_USD`, `NAS100_USD` | `TSLA` |
+| Instruments | `XAU_USD`, `NAS100_USD` | `TSLA`, `SPCX` |
 | Sessions | Tokyo, NY (London disabled) | NY only |
-| Rules | Base: candle stop, RR 5 | Config A: 1.5×ATR stop, RR 3, HTF-aligned |
+| Rules | Base: candle stop, RR 5 | TSLA Config A: 1.5×ATR stop, RR 3, HTF-aligned; SPCX original: candle stop, RR 5 |
 | Order type | LIMIT + attached SL/TP | Bracket (MKT + SL stop + TP limit) |
 | Sizing | Pip-based units | Share-based |
 | Sleep pattern | `time.sleep()` | `ib.sleep()` (keeps event loop alive) |
@@ -123,6 +124,7 @@ are stale — SSH into the droplet to see live state. Supervisor is **systemd**.
 | `ms-orb-filtered` | `/opt/ms-orb-oanda-filtered/` | `oanda_bot_filtered/` |
 | `ms-orb-configa` | `/opt/ms-orb-configa/` | `oanda_bot_configa/` |
 | `ms-orb-ctrader` | `/opt/ms-orb-ctrader/` | `ctrader_bot/` |
+| `ms-orb-ctrader-orb` | `/opt/ms-orb-ctrader-orb/` (not deployed yet) | `ctrader_bot/` (second instance, own `.env`) |
 | `ms-orb-ibkr` | `/opt/ms-orb-ibkr/` | `ibkr_bot/` |
 | `ms-orb-oanda-orderflow` | — (not deployed) | `oanda_bot_orderflow/` |
 
@@ -131,7 +133,7 @@ State as of 2026-11-22: `ms-orb-oanda` and `ms-orb-filtered` running single-entr
 on the new paper account (deployed 2026-11-22). It produced no forward data in its first week: no bars on Mon 2026-11-23, then the gateway was down 2026-11-24 → 11-30 (recovered 2026-11-30 22:20 UTC; 0 trades so far). cTrader fractional NAS sizing deployed 2026-11-30.
 
 **Logs.** `ms-orb-oanda` and `ms-orb-filtered` log to the **systemd journal** on the droplet
-(`journalctl -u <svc>`; scanning 7 days is slow). `ms-orb-ibkr` and `ms-orb-ctrader` log to
+(`journalctl -u <svc>`; scanning 7 days is slow). `ms-orb-ibkr`, `ms-orb-ctrader` and `ms-orb-ctrader-orb` log to
 `/var/log/<service>.log`.
 
 **IB Gateway.** Runs as a docker container from `/opt/ms-orb-ibkr/deploy/` (`docker compose`,
@@ -140,8 +142,8 @@ image `ghcr.io/gnzsnz/ib-gateway`, IBC auto-login, paper mode). The login is in
 number and trades whatever account the gateway is logged in to. To switch accounts: edit that
 file, `docker compose up -d` (a plain `docker restart` keeps the old login), move
 `ibkr_trades.db` aside, redeploy. A gateway watchdog (systemd timer) probes the API with
-clientId 97 and restarts the container after two failed probes; it looks the container name up (`deploy-ib-gateway-1` under compose v2, `deploy_ib-gateway_1` under v1 — a hard-coded old name left the gateway dead 2026-11-24 → 11-30). A second timer, `ib-gateway-daily-restart.timer`, restarts the gateway at 08:30 New York Mon–Fri (fresh login and data connections before the range). Both are installed by `ibkr_bot/deploy/setup_watchdog.sh`. The gateway also restarts itself at 23:59 UTC (`AUTO_RESTART_TIME`); on 2026-11-23 that ended on an "Unrecognized Username or Password" dialog (cause unknown) with the API port closed. Never log in to the same paper username elsewhere while the bot runs. **The gateway
-version is desupported by IB on 2026-12-15 — pull a newer image before then.**
+clientId 97 and restarts the container after two failed probes; it looks the container name up (`deploy-ib-gateway-1` under compose v2, `deploy_ib-gateway_1` under v1 — a hard-coded old name left the gateway dead 2026-11-24 → 11-30). A second timer, `ib-gateway-daily-restart.timer`, restarts the gateway at 08:30 New York Mon–Fri (fresh login and data connections before the range). Both are installed by `ibkr_bot/deploy/setup_watchdog.sh`. The gateway also restarts itself at 23:59 UTC (`AUTO_RESTART_TIME`); on 2026-11-23 that ended on an "Unrecognized Username or Password" dialog (cause unknown) with the API port closed. Never log in to the same paper username elsewhere while the bot runs. The gateway
+image was updated 2026-12-01 from 10.37.1o to 10.50.1h (`bash tsla_gateway_update.sh go`; old image kept on the droplet as `ib-gateway-rollback:previous`), ahead of IB desupporting the old version on 2026-12-15.
 
 **Deploy = rsync, NOT git pull.** Each bot has `deploy/deploy.sh` that rsyncs the
 local dir to its `/opt` target and `systemctl restart`s its service (`.git`, `.env`,
@@ -150,6 +152,7 @@ local dir to its `/opt` target and `systemctl restart`s its service (`.git`, `.e
 ```bash
 # from local machine, per bot:
 SERVER=146.190.76.14 bash oanda_bot/deploy/deploy.sh
+INSTANCE=orb SERVER=146.190.76.14 bash ctrader_bot/deploy/deploy.sh   # code update for ms-orb-ctrader-orb only
 ssh root@146.190.76.14 'journalctl -u ms-orb-oanda -f'   # tail logs
 ```
 
@@ -164,7 +167,11 @@ ssh root@146.190.76.14 'journalctl -u ms-orb-oanda -f'   # tail logs
 | `tsla_status.sh` | Read-only TSLA bot status since the 2026-11-22 redeploy: service, gateway container, candle lag per day, session events, errors, trades |
 | `tsla_gateway_diag.sh` | Read-only gateway diagnosis: watchdog log, gateway (IBC) login lines, java process, bot data timeouts |
 | `tsla_recover.sh` | Installs the watchdog + daily-restart timer, archives the bot log to `.gz`, restarts gateway and bot |
-| `ctrader_check.sh` | Read-only cTrader bot status: service, settings, `minVol`/step, orders and fills, size-0 skips, errors |
+| `ctrader_check.sh` | Read-only cTrader bot status: service, settings, `minVol`/step, orders and fills, size-0 skips, errors. `bash ctrader_check.sh orb` checks the TSLA + SpaceX instance |
+| `ctrader_bot/deploy/orb_init.sh` | One-time setup of `ms-orb-ctrader-orb`: prompts for the new account ID and tokens, writes its `.env`, syncs code, installs the service (not started), optionally stops `ms-orb-ctrader`, then lists the broker's TSLA/SpaceX symbol names |
+| `ctrader_bot/deploy/orb_start.sh TSLA=<name> SPCX=<name>` | Sets the broker symbol names for that instance and starts it |
+| `tsla_gateway_update.sh` | No argument: read-only, shows the running gateway image and version. `go`: pulls the newer `stable` image, recreates the container, restarts the bot (keeps the old image as `ib-gateway-rollback:previous`). `rollback`: returns to that image. Refuses during the NY session or while in a trade |
+| `tsla_fills_check.sh` | Read-only: adds up the fills and commissions IB reported at the bot's latest start and shows them next to the bot's trade record |
 | `tsla_readonly_fix.sh` | Restarts the gateway and the bot (clears a "Read-Only mode" Error 321 seen on an account's first login) |
 | `ctrader_bot/deploy/push_trial_env.sh`, `set_risk.sh` | Switch FTMO trial account / set risk on the droplet |
 
@@ -191,6 +198,8 @@ When writing such scripts: inside an `ssh ... 'bash -s' <<EOF` block, give `dock
 - **IBKR: every `reqHistoricalData` times out while the API still answers** (seen 2026-11-23 from 05:28 UTC, after IB's ~05:00 UTC reset, for the whole NY session): the handshake watchdog cannot see it and the bot does not react to it (open). The 08:30 New York daily gateway restart is the mitigation.
 - **IBKR tests** run in any order: `python3 -m pytest -q ibkr_bot`.
 - **cTrader NAS sizing** (fixed and deployed 2026-11-30): `calculate_position_size()` in `ctrader_bot/strategy.py` used `int()` (whole units), so on the 10k trial a NAS stop wider than ~100 points sized to 0 (`Position size is 0, skipping trade`, confirmed for NAS100 Tokyo 2026-11-22) and every other NAS trade was under-sized (e.g. 1.31 → 1 unit). FTMO `US100.cash` is `minVol=1, step=1` in centi-units = 0.01 index units (XAU is `minVol=100` = 1 oz). Sizing now takes the broker step via `CTraderClient.get_volume_step()` and rounds down to it; units can be fractional (order lines read e.g. `1.3 units`). Still open: after a size-0 skip the session stays in `PENDING_ORDER` until close. Read-only status script: `bash ctrader_check.sh` (repo root, needs a normal terminal for the password).
+- **cTrader symbol names for a new account**: `python3 list_symbols.py TSLA SPACE` in the instance directory on the droplet (read-only; only while that instance's bot is stopped, it shares the token file). `orb_init.sh` runs it for you.
+- **FTMO and SpaceX**: FTMO lists `SPCX` on cTrader since 2026-06-18, long-only during the IPO lock-up (end date not known); hence `LONG_ONLY_INSTRUMENTS`. TSLA on FTMO is only third-party confirmed. Pepperstone (`SPCX.US`) and FP Markets also list SpaceX on cTrader. On TSLA the original rules backtested worse than Config A (4yr, two-entry candle stop 5:1: PF 1.07, maxDD 66.7R, breakeven at 2× costs, vs Config A PF 1.26, maxDD 20.9R — commit 2231668); the single-entry form and SpaceX have not been backtested, and a tight candle stop at 1% risk can need more margin than a share CFD account allows.
 - **cTrader log timestamps are UTC**; Tokyo range starts 23:00 UTC (the Sunday session started recording at 23:10 UTC on 2026-11-22). When grepping for session events, exclude the 5-minute status lines with `grep -v "State:"`.
 
 ## Research findings (win-rate vs reward-risk)
