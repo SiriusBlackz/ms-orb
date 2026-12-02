@@ -143,14 +143,25 @@ IBKR forward test so far: no data in the first week (no bars Mon 2026-11-23, gat
 LONG 3,293 @ 423.17 at 11:05 NY (range 421.07 / 413.13, SL 420.10, TP 432.25, slippage +0.01R), closed by the
 15:55 time exit at 424.13, recorded +$3,171 / +0.31R. SPCX's first session is 2026-12-02.
 
-Open on the IBKR bot (2026-12-01):
-- **P&L mismatch on that trade, unresolved**: account value rose only +$2,389 (1,000,666.52 at the 08:31 start →
-  1,003,055.84 after) against the recorded +$3,171, and the last closing fills in the log work out near 423.5–423.6,
-  below the 424.13 average the bot logged. `bash tsla_fills_check.sh` totals the fills; not run yet.
-- **SPCX identity not confirmed**: IB resolved the ticker to one contract (conId 890493863) but the company name
-  has not been checked (`reqContractDetails`). Real-time data and shortability for SPCX on the paper account are
-  also unknown until its first session.
-- Gateway 10.50.1h has not yet been through an 08:30 NY restart or a session; whether 10.50 clears IB's
+**2026-12-02 (second session, first on gateway 10.50): TSLA entry broken, no trade recorded.** Gateway 10.50 answers
+every new order with message 10349 ("Order TIF was set to DAY based on order preset"); ib_insync 0.9.86 treats any
+unknown code on an order id as a rejection and marks the order `Cancelled` locally while it stays live at IB. The bot
+saw the LONG 3,982 entry (10:15 NY, signal 422.21) as dead after 3s, cancelled the bracket mid-fill (235 shares bought
+@ 422.89), sold the 75 it saw at that moment and left **160 TSLA shares, no stop**, so TSLA is `TRADING BLOCKED` until
+the account is flat (`bash tsla_flatten.sh go`). SPCX ran its first session: real-time bars, range 138.78 / 135.24,
+no breakout signal. Fix written 2026-12-02, **not deployed yet** (`ibkr_client.py`): 10349 is filtered before
+ib_insync sees it (`BENIGN_ORDER_NOTICES`), every order carries `tif="DAY"`, a cancelled entry is flattened by
+account position until flat, and a close counts as done when the account is flat. Until it is deployed every entry
+AND every time exit on gateway 10.50 misbehaves the same way. Whether `tif="DAY"` alone stops 10349 is not yet seen live.
+
+Open on the IBKR bot (2026-12-02):
+- **2026-12-01 trade record confirmed by fills**: 3,293 bought @ 423.1654 (36 fills), sold @ 424.1285 (62 fills),
+  gross +$3,171.38, commission $61.72, IB realised +$3,109.66 (`bash tsla_entry_diag.sh`). The bot's `pnl` is gross of
+  commission. Account value rose only +$2,389 over the day; the remaining ~$720 gap is not explained by the fills.
+- **SPCX confirmed 2026-12-02** (`bash spcx_check.sh`): conId 890493863 is SPACE EXPLORATION TECHN-CL A, NASDAQ common
+  stock, ISIN US84615Q1031; real-time quotes; shortable on the paper account (level 3, ~29M shares). No SPCX order
+  has been sent yet.
+- Gateway 10.50.1h came through the 08:30 NY restart on 2026-12-02 with real-time bars; whether 10.50 clears IB's
   2026-12-15 cutoff is not confirmed (only that 10.37 was the version being dropped).
 - `tsla_status.sh` startup-settings section predates the two-symbol log lines; the startup check is
   `grep -E 'Instruments:|rules \||Contract|DISABLED' /var/log/ms-orb-ibkr.log | tail`.
@@ -195,6 +206,9 @@ ssh root@146.190.76.14 'journalctl -u ms-orb-oanda -f'   # tail logs
 | `ctrader_bot/deploy/orb_start.sh TSLA=<name> SPCX=<name>` | Sets the broker symbol names for that instance and starts it |
 | `tsla_gateway_update.sh` | No argument: read-only, shows the running gateway image and version. `go`: pulls the newer `stable` image, recreates the container, restarts the bot (keeps the old image as `ib-gateway-rollback:previous`). `rollback`: returns to that image. Refuses during the NY session or while in a trade |
 | `tsla_fills_check.sh` | Read-only: adds up the fills and commissions IB reported at the bot's latest start and shows them next to the bot's trade record |
+| `tsla_entry_diag.sh ["YYYY-MM-DD HH:MM" UTC] [fills day]` | Read-only: every log line of an entry minute, later order/position lines, startup check, SPCX lines, and one day's fills totalled per side with IB's commission and realised P&L |
+| `tsla_flatten.sh` | No argument: read-only, shows the TSLA position, working orders and quote. `go`: closes a leftover TSLA position through the gateway (clientId 96, bot keeps running); refuses unless it is exactly `SHARES` (default 160), while TSLA orders are working or the bot is in a trade |
+| `spcx_check.sh [SYMBOL]` | Read-only: company name and details of the contract IB resolves for SPCX, quote, shortable shares/level on the paper account, last 5 daily bars |
 | `tsla_readonly_fix.sh` | Restarts the gateway and the bot (clears a "Read-Only mode" Error 321 seen on an account's first login) |
 | `ctrader_bot/deploy/push_trial_env.sh`, `set_risk.sh` | Switch FTMO trial account / set risk on the droplet |
 
@@ -216,6 +230,8 @@ When writing such scripts: inside an `ssh ... 'bash -s' <<EOF` block, give `dock
 - **Verify entry above range**: for longs, `entry_price > opening_range_high`; for shorts, `entry_price < opening_range_low`. Because entries are shallow (often only 1–2 pts outside the range), they can *look* like they're in-range on a chart even when they technically aren't.
 - **Session state dump**: every 5 minutes `main.py` logs all session states + ranges via `_log_status()`. Grep the log for `=== Status` lines. A disabled session (London) shows `SESSION_CLOSED` with 0 trades and no range whenever no session is active — that is normal, not a sign it traded.
 - **OANDA `401 Insufficient authorization` on candle requests**: intermittent, hits both OANDA bots in the same second, ~30/day at weekends and 0–2 on normal trading days. Looks server-side; the next poll succeeds. Only worth chasing if it clusters inside a session.
+- **IBKR `Error 10349 ... Order TIF was set to DAY based on order preset` followed by `Canceled order:`**: not a cancel — ib_insync marks the order `Cancelled` locally on any code outside its small warning list while the order is live at IB (cause of the 2026-12-02 TSLA failure). Add further such codes to `BENIGN_ORDER_NOTICES` in `ibkr_bot/ibkr_client.py`.
+- **ssh in helper scripts re-splits arguments on spaces**: pass values without spaces (`tsla_entry_diag.sh` sends day and time separately).
 - **IBKR `Error 321 ... Read-Only mode`**: the gateway's API is read-only, every order would be rejected. `bash tsla_readonly_fix.sh`.
 - **IBKR bot crash-looping with `API connection failed: TimeoutError()`** right after `Connected`: the gateway's java process is alive but not logged in (socat accepts TCP, API port closed). Check `/var/log/ib-gateway-watchdog.log` and the gateway log (`bash tsla_gateway_diag.sh`); recover with `bash tsla_recover.sh`.
 - **IBKR: every `reqHistoricalData` times out while the API still answers** (seen 2026-11-23 from 05:28 UTC, after IB's ~05:00 UTC reset, for the whole NY session): the handshake watchdog cannot see it and the bot does not react to it (open). The 08:30 New York daily gateway restart is the mitigation.

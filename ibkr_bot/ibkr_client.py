@@ -70,6 +70,17 @@ class ExitFill:
 # Order states that mean the order is dead and will never fill.
 DEAD_ORDER_STATES = ("Cancelled", "ApiCancelled", "Inactive")
 
+# IB messages that arrive on an order's id but are notices, not rejections.
+# ib_insync marks an order "Cancelled" locally on any code it does not know as a
+# warning, while the order stays live at IB. 10349 ("Order TIF was set to DAY
+# based on order preset", sent by gateway 10.50 for an order without a TIF) did
+# that to a live entry on 2026-12-02: the bot cancelled a filling bracket and was
+# left with 160 untracked shares.
+BENIGN_ORDER_NOTICES = frozenset({10349})
+
+# Every order carries an explicit time-in-force so the gateway has no preset to apply.
+ORDER_TIF = "DAY"
+
 
 class IBKRClient:
     """Client for Interactive Brokers via ib_insync."""
@@ -92,6 +103,7 @@ class IBKRClient:
         self.client_id = client_id or TradingConfig.IBKR_CLIENT_ID
         self.ib = IB()
         self._connected = False
+        self._ignore_benign_order_notices()
 
         # Cached contracts per instrument, and the ones IB could not resolve
         self._contracts: dict[str, Contract] = {}
@@ -107,6 +119,23 @@ class IBKRClient:
         # Register event handlers for disconnect/error detection
         self.ib.disconnectedEvent += self._on_disconnect
         self.ib.errorEvent += self._on_error
+
+    def _ignore_benign_order_notices(self) -> None:
+        """Keep ib_insync from treating informational order messages as a cancel."""
+        try:
+            wrapper = self.ib.wrapper
+            original = wrapper.error
+
+            def error(reqId, errorCode, *args, **kwargs):
+                if errorCode in BENIGN_ORDER_NOTICES:
+                    text = args[0] if args else ""
+                    logger.info(f"IB notice {errorCode} on order {reqId} (ignored): {text}")
+                    return
+                return original(reqId, errorCode, *args, **kwargs)
+
+            wrapper.error = error
+        except Exception as e:
+            logger.error(f"Could not install the IB order-notice filter: {e}")
 
     def connect(self) -> bool:
         """Connect to TWS/Gateway.
@@ -595,6 +624,9 @@ class IBKRClient:
             sl_order = bracket[2]
             sl_order.transmit = True  # Last order transmits all
 
+            for o in (parent, tp_order, sl_order):
+                o.tif = ORDER_TIF
+
             # Place all three orders
             parent_trade = self.ib.placeOrder(contract, parent)
             tp_trade = self.ib.placeOrder(contract, tp_order)
@@ -634,13 +666,9 @@ class IBKRClient:
 
             # Cancelled without a full fill. A partial fill would now be an
             # unprotected position (its children were cancelled) - flatten it.
-            filled = getattr(parent_trade.orderStatus, "filled", 0) or 0
-            if filled > 0:
-                logger.critical(
-                    f"Entry for {instrument} partially filled ({filled} shares) "
-                    f"before cancel; flattening"
-                )
-                self.close_position(instrument)
+            # Fills can keep arriving after the cancel was sent, so this goes
+            # by the account's position, not by the order's fill count.
+            self._flatten_after_failed_entry(instrument, parent_trade)
             why = self._order_errors.get(parent_trade.order.orderId)
             return OrderResult(
                 success=False,
@@ -653,6 +681,38 @@ class IBKRClient:
             # Never leave a half-placed bracket working after an exception.
             self._cancel_trades([parent_trade, tp_trade, sl_trade])
             return OrderResult(success=False, error=str(e))
+
+    def _flatten_after_failed_entry(self, instrument: str, parent_trade, attempts: int = 5) -> None:
+        """Close whatever a cancelled entry left behind, until the account is flat.
+
+        The bot only enters from a flat account, so any position found here
+        came from this entry. Each pass waits for late fills, then closes the
+        position that is actually there and looks again.
+        """
+        for attempt in range(1, attempts + 1):
+            self.ib.sleep(2)
+            units = self.get_position_units(instrument)
+            if units is None:
+                logger.critical(
+                    f"Entry for {instrument} was cancelled but the position cannot be read; "
+                    f"not flattened"
+                )
+                return
+            if units == 0:
+                if attempt > 1:
+                    logger.warning(f"{instrument} flat again after the cancelled entry")
+                return
+            filled = getattr(parent_trade.orderStatus, "filled", 0) or 0
+            logger.critical(
+                f"Entry for {instrument} left {units} shares after the cancel "
+                f"(order reports {filled} filled); flattening, attempt {attempt}/{attempts}"
+            )
+            self.close_position(instrument)
+        units = self.get_position_units(instrument)
+        if units:
+            logger.critical(
+                f"{instrument} still holds {units} shares after {attempts} flatten attempts"
+            )
 
     def get_exit_fill(self, instrument: str, since: Optional[datetime] = None,
                       entry_action: Optional[str] = None) -> Optional[ExitFill]:
@@ -743,9 +803,30 @@ class IBKRClient:
             quantity = abs(units)
 
             order = MarketOrder(action=action, totalQuantity=quantity)
+            order.tif = ORDER_TIF
             trade = self.ib.placeOrder(contract, order)
 
             status = self._wait_for_fill(trade, TradingConfig.EXIT_FILL_TIMEOUT)
+
+            if status != "Filled":
+                # The order status can be wrong (see BENIGN_ORDER_NOTICES); the
+                # position is what counts. Flat = the close went through.
+                self.ib.sleep(2)
+                if self.get_position_units(instrument) == 0:
+                    fills = getattr(trade, "fills", None) or []
+                    shares = sum(f.execution.shares for f in fills)
+                    price = (sum(f.execution.shares * f.execution.price for f in fills) / shares
+                             if shares else (trade.orderStatus.avgFillPrice or None))
+                    logger.warning(
+                        f"Close order for {instrument} reports {status} but the account is flat; "
+                        f"treating it as filled @ {price}"
+                    )
+                    return OrderResult(
+                        success=True,
+                        order_id=trade.order.orderId,
+                        fill_price=float(price) if price else None,
+                        units=-units,
+                    )
 
             if status == "Filled":
                 fill_price = trade.orderStatus.avgFillPrice

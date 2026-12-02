@@ -17,6 +17,12 @@ Covers the failures found in the 2026-11-17 audit of the paper bot:
      at startup; a position with its bracket working is adopted.
   7. The time exit waits for the closing fill and records its real price.
 
+Cancelled-entry cleanup (2026-12-02, gateway 10.50 notice 10349):
+  7a. An informational IB message on an order id does not mark it Cancelled.
+  7b. Every order carries an explicit TIF.
+  7c. Shares that fill after the cancel was sent are flattened as well.
+  7d. A close counts as done when the account is flat, whatever the order status.
+
 Two instruments (2026-12-01, SPCX added on the original rules):
   8. Each instrument has its own trader and rule set; a position in one does
      not block or close the other.
@@ -223,6 +229,81 @@ class TestEntry(unittest.TestCase):
         self.assertTrue(res.success)
         self.assertEqual(res.fill_price, 378.00)
         self.assertIn("TSLA", client._brackets)
+
+
+class TestCancelledEntryCleanup(unittest.TestCase):
+    """2026-12-02: gateway 10.50 sent notice 10349 on every order, ib_insync
+    marked the live entry Cancelled, the bot cancelled a filling bracket, sold
+    the 75 shares it saw and left the 160 that filled afterwards."""
+
+    def test_notice_10349_does_not_cancel_a_live_order(self):
+        from ib_insync import MarketOrder, OrderStatus, Stock, Trade
+        client = IBKRClient()          # real ib_insync objects, no connection
+        wrapper = client.ib.wrapper
+        wrapper.clientId = 1
+        order = MarketOrder("BUY", 10)
+        order.orderId = 804
+        trade = Trade(Stock("TSLA", "SMART", "USD"), order,
+                      OrderStatus(orderId=804, status="PendingSubmit"), [], [])
+        wrapper.trades[(1, 804)] = trade
+        wrapper.error(804, 10349, "Order TIF was set to DAY based on order preset.", "")
+        self.assertEqual(trade.orderStatus.status, "PendingSubmit")
+        wrapper.error(804, 201, "Order rejected", "")     # a real rejection still cancels
+        self.assertEqual(trade.orderStatus.status, "Cancelled")
+
+    def test_every_order_carries_an_explicit_tif(self):
+        client = make_client()
+        fake = client.ib
+        fake.on_sleep = lambda f: (f.trades[0].fill(100.0)
+                                   if f.trades[0].orderStatus.status == "PendingSubmit" else None)
+        client.place_market_order("TSLA", 100, stop_loss=99.0, take_profit=103.0)
+        fake.position_units = 100
+        fake.on_sleep = None
+        client.close_position("TSLA")
+        self.assertEqual(len(fake.trades), 4)
+        self.assertEqual([t.order.tif for t in fake.trades], ["DAY"] * 4)
+
+    def test_fills_after_the_cancel_are_flattened_too(self):
+        """75 filled when the bot looks, 235 by the time the cancel lands -> all 235 go."""
+        client = make_client()
+        fake = client.ib
+        orig_cancel = fake.cancelOrder
+
+        def cancel(order):
+            orig_cancel(order)
+            if order is fake.trades[0].order:
+                fake.trades[0].orderStatus.filled = 75
+                fake.position_units = 235
+
+        def fill_closes(f):
+            for t in f.trades[3:]:
+                if t.orderStatus.status == "PendingSubmit":
+                    t.fill(99.5)
+                    f.position_units -= t.order.totalQuantity
+        fake.cancelOrder = cancel
+        fake.on_sleep = fill_closes
+        res = client.place_market_order("TSLA", 3982, stop_loss=99.0, take_profit=103.0)
+        self.assertFalse(res.success)
+        self.assertEqual(fake.position_units, 0)
+        self.assertEqual([t.order.totalQuantity for t in fake.trades[3:]], [235])
+        self.assertNotIn("TSLA", client._brackets)
+
+    def test_close_counts_when_the_account_is_flat_whatever_the_status(self):
+        """A closing order wrongly shown as Cancelled, position gone -> success."""
+        client = make_client()
+        fake = client.ib
+        fake.position_units = 75
+
+        def bogus_cancel_then_flat(f):
+            for t in f.trades:
+                if t.orderStatus.status == "PendingSubmit":
+                    t.orderStatus.status = "Cancelled"
+                    t.orderStatus.avgFillPrice = 422.61
+                    f.position_units = 0
+        fake.on_sleep = bogus_cancel_then_flat
+        res = client.close_position("TSLA")
+        self.assertTrue(res.success)
+        self.assertEqual(res.fill_price, 422.61)
 
 
 class TestExitDetection(unittest.TestCase):
