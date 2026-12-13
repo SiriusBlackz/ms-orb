@@ -409,5 +409,117 @@ class TestNoReentry(unittest.TestCase):
         self.assertEqual(ctx.trade_count, 1)
 
 
+
+class TestFailedEntryClosesSession(unittest.TestCase):
+    """A signal that produces no order closes the session (no retry on later bars)."""
+
+    def _bot(self, order_result=None, balance=10000.0, step=0.01):
+        import main as bot_main
+        from strategy import BreakoutSignal  # noqa: F401
+
+        class Result:
+            def __init__(self, error):
+                self.success, self.error = False, error
+                self.order_id = self.trade_id = self.fill_price = self.units = None
+
+        class Client:
+            placed = 0
+
+            def get_account_balance(self):
+                return balance
+
+            def get_volume_step(self, instrument):
+                return step
+
+            def place_limit_order(self, **kw):
+                Client.placed += 1
+                return order_result or Result("TimeoutError")
+
+        sm = SessionManager(instrument="XAU_USD", client=FakeClient())
+        ctx = sm.get_context(SessionName.TOKYO)
+        ctx.state = SessionState.PENDING_ORDER
+        bot = bot_main.TradingBot.__new__(bot_main.TradingBot)
+        bot.dry_run = False
+        bot.client = Client()
+        bot.session_managers = {"XAU_USD": sm}
+        bot._open_positions = {}
+        bot._pending_orders = {}
+        signal = types.SimpleNamespace(
+            session=SessionName.TOKYO, direction=Direction.LONG,
+            entry_price=3800.0, stop_loss=3790.0, take_profit=3830.0,
+            opening_range=types.SimpleNamespace(high=3799.0, low=3780.0))
+        return bot, ctx, signal, Client
+
+    def test_failed_order_closes_session(self):
+        bot, ctx, signal, client = self._bot()
+        bot._on_signal(signal, "XAU_USD")
+        self.assertEqual(client.placed, 1)
+        self.assertEqual(ctx.state, SessionState.SESSION_CLOSED)
+
+    def test_size_zero_closes_session(self):
+        bot, ctx, signal, client = self._bot(balance=1.0, step=1.0)
+        bot._on_signal(signal, "XAU_USD")
+        self.assertEqual(client.placed, 0)
+        self.assertEqual(ctx.state, SessionState.SESSION_CLOSED)
+
+    def test_missing_balance_closes_session(self):
+        bot, ctx, signal, client = self._bot(balance=0.0)
+        bot._on_signal(signal, "XAU_USD")
+        self.assertEqual(client.placed, 0)
+        self.assertEqual(ctx.state, SessionState.SESSION_CLOSED)
+
+
+
+class TestPositionNotionalCap(unittest.TestCase):
+    def test_cap_cuts_oversized_share_position(self):
+        from strategy import cap_position_size
+        # 12,373 SPCX @ 140.10 on a 100k account = 17.3x; 2x cap -> 1,427 shares
+        self.assertEqual(cap_position_size(12373, 100000.0, 140.10, 2.0, step=1.0), 1427)
+
+    def test_cap_leaves_small_position_and_disabled_cap_alone(self):
+        from strategy import cap_position_size
+        self.assertEqual(cap_position_size(469, 100000.0, 344.74, 2.0, step=1.0), 469)
+        self.assertEqual(cap_position_size(12373, 100000.0, 140.10, 0.0, step=1.0), 12373)
+
+    def test_cap_respects_fractional_step(self):
+        from strategy import cap_position_size
+        self.assertEqual(cap_position_size(5.0, 10000.0, 26000.0, 2.0, step=0.01), 0.76)
+
+
+
+class TestClassifyExit(unittest.TestCase):
+    """A broker-side close is a stop/target only when it is at that level."""
+
+    def test_long(self):
+        from strategy import classify_exit
+        L = Direction.LONG  # entry 100, stop 99 (1R), target 103
+        self.assertEqual(classify_exit(L, 100, 99.0, 99, 103), "stop")
+        self.assertEqual(classify_exit(L, 100, 98.7, 99, 103), "stop")     # slipped
+        self.assertEqual(classify_exit(L, 100, 103.0, 99, 103), "target")
+        self.assertEqual(classify_exit(L, 100, 103.4, 99, 103), "target")  # gap
+        # NAS 2026-11-29: time exit at +1.89R was recorded as "target"
+        self.assertIsNone(classify_exit(L, 100, 101.89, 99, 103))
+        self.assertIsNone(classify_exit(L, 100, 99.5, 99, 103))
+
+    def test_short(self):
+        from strategy import classify_exit
+        S = Direction.SHORT  # entry 100, stop 101, target 97
+        self.assertEqual(classify_exit(S, 100, 101.2, 101, 97), "stop")
+        self.assertEqual(classify_exit(S, 100, 96.9, 101, 97), "target")
+        self.assertIsNone(classify_exit(S, 100, 98.5, 101, 97))
+
+    def test_past_session_close(self):
+        import main as bot_main
+        from datetime import time as dtime
+        bot = bot_main.TradingBot.__new__(bot_main.TradingBot)
+        f = bot._past_session_close
+        self.assertFalse(f(SessionName.NY, dtime(15, 54)))
+        self.assertTrue(f(SessionName.NY, dtime(15, 55)))
+        self.assertFalse(f(SessionName.TOKYO, dtime(23, 0)))   # mid session
+        self.assertFalse(f(SessionName.TOKYO, dtime(2, 53)))
+        self.assertTrue(f(SessionName.TOKYO, dtime(2, 54)))
+        self.assertFalse(f(SessionName.TOKYO, dtime(18, 0)))   # next range
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

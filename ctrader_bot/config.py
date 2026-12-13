@@ -118,6 +118,10 @@ class TradingConfig:
 
     # Risk management
     RISK_PER_TRADE: float = float(os.getenv("RISK_PER_TRADE", "0.01"))  # 1% of account
+    # Cap on position notional as a multiple of account balance (0 = no cap).
+    # Off by default: XAU/NAS positions are normally several times the balance.
+    # The share-CFD instance sets it in its .env (tight candle stops).
+    MAX_POSITION_NOTIONAL_MULT: float = float(os.getenv("MAX_POSITION_NOTIONAL_MULT", "0"))
     RR_TARGET: float = float(os.getenv("RR_TARGET", "3.0"))  # Risk-reward ratio
     MAX_TRADES_PER_SESSION: int = int(os.getenv("MAX_TRADES_PER_SESSION", "1"))
 

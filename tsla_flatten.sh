@@ -5,6 +5,7 @@
 #   bash tsla_flatten.sh            read-only: position, working orders, quote
 #   bash tsla_flatten.sh go         close the position if it is exactly 160 shares
 #   SHARES=<n> bash tsla_flatten.sh go     same for a different expected size
+#   SYMBOL=SPCX SHARES=10349 bash tsla_flatten.sh [go]    another symbol (long or short)
 #
 # Safety: refuses unless the position equals the expected size, refuses while any
 # TSLA order is working (that would be a live bracket of the bot), refuses when
@@ -14,13 +15,14 @@
 # Waits 60s for the fill; an unfilled order is cancelled again.
 MODE="${1:-show}"
 SHARES="${SHARES:-160}"
-ssh root@146.190.76.14 'bash -s' -- "$MODE" "$SHARES" <<'EOF'
-MODE="$1"; SHARES="$2"
+SYMBOL="${SYMBOL:-TSLA}"
+ssh root@146.190.76.14 'bash -s' -- "$MODE" "$SHARES" "$SYMBOL" <<'EOF'
+MODE="$1"; SHARES="$2"; SYMBOL="$3"
 cd /opt/ms-orb-ibkr || exit 1
-echo "=== Bot's last TSLA status line ==="
-grep "TSLA | NY | State:" /var/log/ms-orb-ibkr.log | tail -1 | cut -c1-160
-BOTSTATE=$(grep "TSLA | NY | State:" /var/log/ms-orb-ibkr.log | tail -1 | sed -E 's/.*State: ([A-Z_]+).*/\1/')
-./venv/bin/python3 - "$MODE" "$SHARES" "$BOTSTATE" <<'PY'
+echo "=== Bot's last $SYMBOL status line ==="
+grep "$SYMBOL | NY | State:" /var/log/ms-orb-ibkr.log | tail -1 | cut -c1-160
+BOTSTATE=$(grep "$SYMBOL | NY | State:" /var/log/ms-orb-ibkr.log | tail -1 | sed -E 's/.*State: ([A-Z_]+).*/\1/')
+./venv/bin/python3 - "$MODE" "$SHARES" "$BOTSTATE" "$SYMBOL" <<'PY'
 import logging, math, sys
 from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
@@ -28,7 +30,8 @@ from ib_insync import IB, Stock, MarketOrder, LimitOrder
 
 mode, expected, botstate = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 logging.getLogger("ib_insync").setLevel(logging.CRITICAL)
-SYMBOL = "TSLA"
+SYMBOL = sys.argv[4]
+PREFIX = "" if SYMBOL == "TSLA" else f"SYMBOL={SYMBOL} "
 have = lambda x: x is not None and not (isinstance(x, float) and math.isnan(x)) and x > 0
 
 ib = IB()
@@ -82,18 +85,19 @@ def stop(msg):
     sys.exit(0)
 
 if mode != "go":
-    stop("Read-only run: nothing sent. Close the position with:  bash tsla_flatten.sh go")
+    stop(f"Read-only run: nothing sent. Close the position with:  "
+         f"{PREFIX}SHARES={abs(units)} bash tsla_flatten.sh go")
 
 print("=== Closing ===")
 if units == 0:
     stop("Already flat: nothing to do.")
 if abs(units) != expected:
     stop(f"REFUSED: position is {units} shares, expected {expected}. "
-         f"If {units} is right, run:  SHARES={abs(units)} bash tsla_flatten.sh go")
+         f"If {units} is right, run:  {PREFIX}SHARES={abs(units)} bash tsla_flatten.sh go")
 if working:
-    stop("REFUSED: TSLA orders are working (listed above). Not touching a live bracket.")
+    stop(f"REFUSED: {SYMBOL} orders are working (listed above). Not touching a live bracket.")
 if botstate in ("IN_TRADE", "PENDING_ORDER"):
-    stop(f"REFUSED: the bot's last status shows TSLA {botstate}.")
+    stop(f"REFUSED: the bot's last status shows {SYMBOL} {botstate}.")
 if not (rth or ext):
     stop("REFUSED: outside 04:00-20:00 New York on a weekday; no order would fill now.")
 

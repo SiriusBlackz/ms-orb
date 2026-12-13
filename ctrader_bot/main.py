@@ -28,7 +28,7 @@ from config import (
 )
 from ctrader_client import CTraderClient, Candle, Position
 from session_manager import SessionManager, SessionState, TradeRecord
-from strategy import BreakoutSignal, Direction, calculate_position_size
+from strategy import BreakoutSignal, Direction, calculate_position_size, cap_position_size, classify_exit
 from trade_logger import TradeLogger, calculate_pnl, calculate_rr_achieved
 
 # Set up logging
@@ -244,7 +244,8 @@ class TradingBot:
         # Get account balance for position sizing
         balance = self.client.get_account_balance()
         if balance <= 0:
-            logger.error("Failed to get account balance, skipping trade")
+            logger.error(f"Failed to get account balance, skipping trade | {instrument}")
+            self._close_session_without_entry(instrument, signal, "no account balance")
             return
 
         # Calculate position size
@@ -256,8 +257,22 @@ class TradingBot:
             step=self.client.get_volume_step(instrument),
         )
 
+        capped = cap_position_size(
+            units, balance, signal.entry_price,
+            TradingConfig.MAX_POSITION_NOTIONAL_MULT,
+            step=self.client.get_volume_step(instrument),
+        )
+        if capped != units:
+            logger.warning(
+                f"SIZE CAPPED | {instrument} | {units} -> {capped} units "
+                f"({TradingConfig.MAX_POSITION_NOTIONAL_MULT}x balance notional limit; "
+                f"risk-based size was {units * signal.entry_price / balance:.1f}x)"
+            )
+            units = capped
+
         if units <= 0:
             logger.warning(f"Position size is 0, skipping trade | {instrument}")
+            self._close_session_without_entry(instrument, signal, "position size 0")
             return
 
         # Adjust units for direction
@@ -337,21 +352,22 @@ class TradingBot:
                 sm.set_pending_order_id(signal.session, result.order_id)
 
         else:
-            # Order placement failed — revert state to WATCHING_FOR_BREAKOUT
-            logger.error(f"ORDER FAILED | {instrument} | {result.error}")
-            sm = self.session_managers[instrument]
-            ctx = sm.get_context(signal.session)
-            if ctx.state == SessionState.PENDING_ORDER:
-                # Reset direction so the same breakout can re-trigger
-                if ctx.breakout_detector:
-                    ctx.breakout_detector.reset_direction(signal.direction)
-                ctx.current_trade = None
-                ctx.pending_order_id = None
-                ctx.pending_order_time = None
-                ctx.state = SessionState.WATCHING_FOR_BREAKOUT
-                logger.info(
-                    f"[{signal.session.value}] {instrument} -> WATCHING_FOR_BREAKOUT (order failed)"
-                )
+            # Order placement failed — no entry this session. A later bar must not
+            # re-enter: the backtest takes the breakout candle or nothing, and a
+            # request that timed out may still be working at the broker.
+            logger.error(f"ORDER FAILED | {instrument} | {result.error or 'no reason given'}")
+            self._close_session_without_entry(instrument, signal, "entry order failed")
+
+    def _close_session_without_entry(self, instrument: str, signal, reason: str) -> None:
+        """Close the session for this instrument after a signal that produced no order."""
+        ctx = self.session_managers[instrument].get_context(signal.session)
+        if ctx.state != SessionState.PENDING_ORDER:
+            return
+        ctx.current_trade = None
+        ctx.pending_order_id = None
+        ctx.pending_order_time = None
+        ctx.state = SessionState.SESSION_CLOSED
+        logger.warning(f"[{signal.session.value}] {instrument} -> SESSION_CLOSED ({reason})")
 
     def _on_trade_closed(self, record, instrument: str) -> None:
         """Handle trade closed notification from session manager.
@@ -536,14 +552,14 @@ class TradingBot:
                         trade_details = self.client.get_trade_details(trade_id)
                         if trade_details and trade_details.get("averageClosePrice"):
                             exit_price = float(trade_details["averageClosePrice"])
-                            # Determine exit reason by comparing close price
-                            # distance to SL vs TP
-                            sl_dist = abs(exit_price - pos_info["stop_loss"])
-                            tp_dist = abs(exit_price - pos_info["take_profit"])
-                            if sl_dist < tp_dist:
-                                exit_reason = "stop"
-                            else:
-                                exit_reason = "target"
+                            # Stop / target only when the close is at that level;
+                            # anything between is a time exit or a manual close
+                            exit_reason = classify_exit(
+                                pos_info["direction"], pos_info["entry_price"], exit_price,
+                                pos_info["stop_loss"], pos_info["take_profit"],
+                            ) or (
+                                "time" if self._past_session_close(pos_info["session"]) else "manual"
+                            )
                             logger.debug(
                                 f"Trade details | {instrument} | "
                                 f"closePrice={exit_price:.5f} reason={exit_reason}"
@@ -624,6 +640,16 @@ class TradingBot:
             except Exception as e:
                 logger.error(f"Error checking position for {instrument}: {e}", exc_info=True)
 
+    def _past_session_close(self, session, current_time=None) -> bool:
+        """True from the session's close time until its next range start."""
+        if current_time is None:
+            current_time = self._get_current_time_ny().time()
+        config = SESSIONS[session]
+        if config.range_start > config.session_close:
+            # Tokyo style: range_start=18:00, session_close=02:54 (next day)
+            return config.session_close <= current_time < config.range_start
+        return current_time >= config.session_close
+
     def _check_time_exits(self) -> None:
         """Check if any positions need to be closed due to session time exit."""
         now = self._get_current_time_ny()
@@ -632,21 +658,7 @@ class TradingBot:
         for instrument in list(self._open_positions.keys()):
             pos_info = self._open_positions[instrument]
             session = pos_info["session"]
-            config = SESSIONS[session]
-
-            # Check if it's time to close
-            should_close = False
-
-            # Handle midnight crossing for Tokyo
-            if config.range_start > config.session_close:
-                # Tokyo style: e.g. range_start=18:00, session_close=02:54
-                # Close when: past session_close AND before range_start (next session)
-                should_close = (
-                    current_time >= config.session_close
-                    and current_time < config.range_start
-                )
-            else:
-                should_close = current_time >= config.session_close
+            should_close = self._past_session_close(session, current_time)
 
             if should_close:
                 logger.info(
@@ -776,6 +788,7 @@ class TradingBot:
         logger.info(f"Risk per trade: {TradingConfig.RISK_PER_TRADE:.1%}")
         logger.info(f"RR Target: {TradingConfig.RR_TARGET}")
         logger.info(f"Max trades per session: {TradingConfig.MAX_TRADES_PER_SESSION}")
+        logger.info(f"Max position notional: {TradingConfig.MAX_POSITION_NOTIONAL_MULT}x balance (0 = no cap)")
         logger.info("=" * 60)
 
         # Test connection

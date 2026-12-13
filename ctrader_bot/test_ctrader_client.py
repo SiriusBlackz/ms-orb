@@ -32,7 +32,7 @@ os.environ.update(
 )
 
 from ctrader_client import (  # noqa: E402
-    PT, PRICE_SCALE, CTraderClient, SymbolInfo,
+    PT, PRICE_SCALE, CTraderClient, CTraderConnection, CTraderError, SymbolInfo,
 )
 
 NOW = datetime.now(timezone.utc)
@@ -341,6 +341,51 @@ class TestFractionalSizing(unittest.TestCase):
         }
         pos = client.get_position("NAS100_USD")
         self.assertEqual(pos.units, -0.7)   # was 70 // 100 == 0 -> looked flat
+
+
+
+class TestReloginWhenDeauthorized(unittest.TestCase):
+    """"Trading account is not authorized" on an open socket forces a fresh login."""
+
+    def _run(self, description, payload_type=None, last_forced=0.0):
+        conn = CTraderConnection.__new__(CTraderConnection)
+        closed = []
+
+        class WS:
+            async def send(self, raw):
+                import json
+                msg_id = json.loads(raw)["clientMsgId"]
+                conn._pending[msg_id].set_result({
+                    "payloadType": PT["OA_ERROR_RES"],
+                    "payload": {"errorCode": "INVALID_REQUEST", "description": description}})
+
+            async def close(self):
+                closed.append(True)
+
+        async def go():
+            conn._loop = asyncio.get_running_loop()
+            conn._pending, conn._ws = {}, WS()
+            conn._last_forced_reconnect = last_forced
+            with self.assertRaises(CTraderError):
+                await conn._request(payload_type or PT["ACCOUNT_AUTH_REQ"] + 1000, {})
+            await asyncio.sleep(0)
+        asyncio.run(go())
+        return len(closed)
+
+    def test_deauthorized_request_drops_the_socket(self):
+        self.assertEqual(self._run("Trading account is not authorized"), 1)
+
+    def test_other_errors_keep_the_socket(self):
+        self.assertEqual(self._run("Unknown symbol"), 0)
+
+    def test_auth_request_itself_is_left_to_the_token_refresh(self):
+        self.assertEqual(
+            self._run("Trading account is not authorized", PT["ACCOUNT_AUTH_REQ"]), 0)
+
+    def test_not_more_than_once_a_minute(self):
+        import time
+        self.assertEqual(
+            self._run("Trading account is not authorized", last_forced=time.monotonic()), 0)
 
 
 if __name__ == "__main__":

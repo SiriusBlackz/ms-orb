@@ -24,6 +24,7 @@ import json
 import logging
 import ssl
 import threading
+import time
 import uuid
 from concurrent.futures import Future as ThreadFuture
 from dataclasses import dataclass
@@ -66,6 +67,8 @@ PT = {
     "GET_TRENDBARS_RES": 2138,
     "OA_ERROR_RES": 2142,
     "ACCOUNTS_TOKEN_INVALIDATED_EVENT": 2147,
+    "CLIENT_DISCONNECT_EVENT": 2148,
+    "ACCOUNT_DISCONNECT_EVENT": 2164,
     "REFRESH_TOKEN_REQ": 2173,
     "REFRESH_TOKEN_RES": 2174,
     "DEAL_LIST_BY_POSITION_ID_REQ": 2179,
@@ -208,6 +211,7 @@ class CTraderConnection:
     HEARTBEAT_SECS = 9
     REQUEST_TIMEOUT = 15
     RECONNECT_BACKOFF = (1, 2, 5, 10, 30)
+    FORCED_RECONNECT_MIN_GAP = 60  # seconds between forced re-logins
 
     def __init__(self):
         env = TradingConfig.CTRADER_ENVIRONMENT
@@ -223,6 +227,7 @@ class CTraderConnection:
         self._order_waiters: dict[str, asyncio.Future] = {}  # clientOrderId/orderId key
         self.ready = threading.Event()
         self._stopping = False
+        self._last_forced_reconnect = 0.0
 
         # caches maintained by the reader
         self.spot_prices: dict[int, dict] = {}       # symbolId -> {bid, ask, ts}
@@ -307,6 +312,23 @@ class CTraderConnection:
             logger.info(f"Reconnecting in {delay}s ...")
             await asyncio.sleep(delay)
 
+    def _force_reconnect(self, why: str) -> None:
+        """Drop the socket so the supervisor logs in again from scratch.
+
+        The server can de-authorize the account on an open socket (seen over the
+        weekend of 2026-12-12: heartbeats fine, every request answered
+        "Trading account is not authorized" for a day, until a restart).
+        """
+        now = time.monotonic()
+        last = getattr(self, "_last_forced_reconnect", 0.0)
+        if last and now - last < self.FORCED_RECONNECT_MIN_GAP:
+            return
+        self._last_forced_reconnect = now
+        logger.warning(f"{why} - dropping the connection to log in again")
+        ws = self._ws
+        if ws is not None:
+            asyncio.ensure_future(ws.close())
+
     def _fail_all_pending(self, reason: str) -> None:
         for fut in list(self._pending.values()) + list(self._order_waiters.values()):
             if not fut.done():
@@ -335,7 +357,11 @@ class CTraderConnection:
         pt = msg.get("payloadType")
         if pt in (ERROR_RES, PT["OA_ERROR_RES"]):
             p = msg.get("payload", {})
-            raise CTraderError(f"{p.get('errorCode')}: {p.get('description')}")
+            text = f"{p.get('errorCode')}: {p.get('description')}"
+            if ("not authorized" in text.lower()
+                    and payload_type not in (PT["APPLICATION_AUTH_REQ"], PT["ACCOUNT_AUTH_REQ"])):
+                self._force_reconnect("Account no longer authorized on this connection")
+            raise CTraderError(text)
         if expect is not None and pt != expect:
             raise CTraderError(f"Expected payloadType {expect}, got {pt}: {msg}")
         return msg.get("payload", {})
@@ -368,6 +394,8 @@ class CTraderConnection:
             elif pt == PT["ACCOUNTS_TOKEN_INVALIDATED_EVENT"]:
                 logger.warning("Access token invalidated — refreshing")
                 asyncio.ensure_future(self._refresh_token_and_reauth())
+            elif pt in (PT["ACCOUNT_DISCONNECT_EVENT"], PT["CLIENT_DISCONNECT_EVENT"]):
+                self._force_reconnect(f"Server sent a disconnect event ({pt})")
             elif pt == HEARTBEAT_EVENT:
                 pass
             # everything else: responses without waiters are ignored
@@ -830,8 +858,10 @@ class CTraderClient:
         try:
             event = self.conn.call(_place())
         except Exception as e:
-            logger.error(f"place_limit_order failed for {instrument}: {e}")
-            return OrderResult(success=False, error=str(e))
+            # str() of a timeout is empty; the bot then logged a blank reason
+            reason = str(e) or type(e).__name__
+            logger.error(f"place_limit_order failed for {instrument}: {reason}")
+            return OrderResult(success=False, error=reason)
 
         etype = _enum(event.get("executionType"), EXEC_NAMES)
         order = event.get("order", {}) or {}

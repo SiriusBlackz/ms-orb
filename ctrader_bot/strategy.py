@@ -365,6 +365,57 @@ def calculate_position_size(
     return int(units) if units == int(units) else units
 
 
+
+def cap_position_size(
+    units: float,
+    account_balance: float,
+    entry_price: float,
+    max_notional_mult: float,
+    step: float = 1.0,
+) -> float:
+    """Limit a position to max_notional_mult x account balance of notional.
+
+    A tight breakout-candle stop at fixed % risk can size a share CFD to many
+    times the account (e.g. a $0.08 stop -> 17x); a gap through the stop then
+    loses far more than the intended risk. 0 or less disables the cap.
+
+    Returns:
+        The capped size, rounded DOWN to the broker step (never above `units`).
+    """
+    if max_notional_mult <= 0 or entry_price <= 0 or step <= 0 or units <= 0:
+        return units
+    max_units = max_notional_mult * account_balance / entry_price
+    if units <= max_units:
+        return units
+    capped = round(math.floor(max_units / step + 1e-9) * step, 6)
+    return int(capped) if capped == int(capped) else capped
+
+
+def classify_exit(
+    direction: "Direction",
+    entry_price: float,
+    exit_price: float,
+    stop_loss: float,
+    take_profit: float,
+    tolerance_r: float = 0.1,
+) -> Optional[str]:
+    """Name a broker-side close from its price: "stop", "target" or None.
+
+    "stop" when the close is at or beyond the stop (within tolerance_r x risk
+    of it), "target" likewise for the take profit. A close between the two is
+    neither (time exit, manual close, account expiry) -> None; the caller names
+    it. The old nearer-of-the-two rule called a +1.9R time exit a "target".
+    """
+    risk = abs(entry_price - stop_loss)
+    tol = risk * tolerance_r
+    sign = 1 if direction == Direction.LONG else -1
+    if sign * (exit_price - stop_loss) <= tol:
+        return "stop"
+    if sign * (take_profit - exit_price) <= tol:
+        return "target"
+    return None
+
+
 if __name__ == "__main__":
     # Test the strategy logic
     logging.basicConfig(level=logging.DEBUG)

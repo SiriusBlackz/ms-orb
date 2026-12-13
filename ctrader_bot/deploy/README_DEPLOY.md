@@ -55,6 +55,39 @@ scp .env root@146.190.76.14:/opt/ms-orb-ctrader/.env
 SERVER=146.190.76.14 bash deploy/deploy.sh
 ```
 
+## Second instance: TSLA + SpaceX, original M5 rules (`ms-orb-ctrader-orb`)
+
+The same code runs a second, independent instance — dir `/opt/ms-orb-ctrader-orb`,
+log `/var/log/ms-orb-ctrader-orb.log`, its own `.env`, token file and `trades.db`.
+Its rules come entirely from its `.env`:
+
+```
+INSTRUMENTS=TSLA,SPCX          SYMBOL_MAP=TSLA=<broker name>,SPCX=<broker name>
+ENABLED_SESSIONS=NY            STOP_MODE=candle        HTF_ALIGN=false
+FIRST_BREAKOUT_ONLY=false      RR_TARGET=5.0           MAX_TRADES_PER_SESSION=1
+LONG_ONLY_INSTRUMENTS=SPCX     # FTMO blocks SPCX shorts during the IPO lock-up
+```
+
+Run from the Mac, in a normal terminal (one password prompt each):
+
+```bash
+cd ctrader_bot && python3 get_token.py           # tokens + account ID for the NEW account
+bash ctrader_bot/deploy/orb_init.sh              # creates the instance, lists symbol names, does not start it
+bash ctrader_bot/deploy/orb_start.sh TSLA=<name> SPCX=<name>
+bash ctrader_check.sh orb                        # read-only status
+INSTANCE=orb SERVER=146.190.76.14 bash ctrader_bot/deploy/deploy.sh   # later code updates
+```
+
+- Two instances must not share one cTrader login: a token refresh by one
+  invalidates the other's. On FTMO (one free trial at a time) this instance
+  therefore **replaces** the XAU/NAS one — `orb_init.sh` offers to stop and
+  disable `ms-orb-ctrader`. Answer `live` for the server on FTMO accounts,
+  `demo` for a broker demo.
+- Position sizes follow the broker's volume step, so they can be fractional.
+- Not backtested on TSLA or SpaceX. A tight breakout-candle stop at 1% risk
+  can produce a position larger than the account's share-CFD margin allows;
+  use a large demo balance or lower `RISK_PER_TRADE`.
+
 ## Prop-firm notes (from the July 2026 research)
 
 - **FTMO**: buy the **Swing** account type (no news/weekend restrictions —

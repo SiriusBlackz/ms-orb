@@ -19,7 +19,7 @@ docker ps --format '{{.Names}} | {{.Image}} | {{.Status}}' < /dev/null
 echo "=== Log file: last write, lines since 2026-11-22 ==="
 ls -l --time-style=long-iso "$LOG"; wc -l < "$T"
 echo "=== Startup settings (latest) ==="
-grep -E "Risk per trade|RR Target|Max trades per session|Connection:|initialized for|Account|NetLiq|Balance" "$T" | tail -8 | cut -c1-220
+grep -E "Instruments:|rules \||Contract|DISABLED|Risk per trade|Max position|Connection:|Account|NetLiq|Balance" "$T" | tail -12 | cut -c1-220
 echo "=== Startup reconciliation / blocks ==="
 grep -E "TRADING BLOCKED|ADOPT|Adopt|adopt|reconcil|Reconcil|stale order|Read-Only|Error 321" "$T" | tail -8 | cut -c1-240
 echo "=== CANDLE LAG per day: bars, max lag (s), bars over 180s ==="
